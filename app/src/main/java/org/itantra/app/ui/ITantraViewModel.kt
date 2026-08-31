@@ -56,7 +56,7 @@ data class MetricSnapshot(
 )
 
 data class AppUiState(
-    val screen: AppScreen = AppScreen.RADIO,
+    val screen: AppScreen = AppScreen.CONTACTS,
     val sourceLanguage: LanguageOption = SupportedLanguages[1],
     val targetLanguage: LanguageOption = SupportedLanguages[1],
     val mode: ConversationMode = ConversationMode.PUSH_TO_TALK,

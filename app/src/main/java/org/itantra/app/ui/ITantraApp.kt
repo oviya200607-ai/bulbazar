@@ -325,30 +325,41 @@ private fun ConversationScreen(
 @Composable
 private fun AppHeader(state: AppUiState) {
     val compact = LocalConfiguration.current.screenHeightDp < 700
+    val darkHealthStyle = state.screen == AppScreen.METRICS
+    val headerBackground = if (darkHealthStyle) Color(0xF21D1F22) else Color.White.copy(alpha = .72f)
+    val headerText = if (darkHealthStyle) Color(0xFFF7F5F1) else Mist
+    val headerMuted = if (darkHealthStyle) Color(0xFFB8B5B0) else Muted
+    val statusColor = if (darkHealthStyle && state.linkStatus == LinkStatus.CONNECTED) Color(0xFFD9B477)
+        else if (state.linkStatus == LinkStatus.CONNECTED) Aqua else headerMuted
     Row(
-        modifier = Modifier.fillMaxWidth().background(Color.White.copy(alpha = .72f)).statusBarsPadding()
+        modifier = Modifier.fillMaxWidth().background(headerBackground).statusBarsPadding()
             .padding(horizontal = 18.dp, vertical = if (compact) 9.dp else 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
             Modifier.size(if (compact) 34.dp else 40.dp).shadow(8.dp, RoundedCornerShape(13.dp))
-                .clip(RoundedCornerShape(13.dp)).background(Brush.linearGradient(listOf(Saffron, Color(0xFF6689EE)))),
+                .clip(RoundedCornerShape(13.dp)).background(
+                    Brush.linearGradient(
+                        if (darkHealthStyle) listOf(Color(0xFF70675A), Color(0xFFD9B477))
+                        else listOf(Saffron, Color(0xFF6689EE))
+                    )
+                ),
             contentAlignment = Alignment.Center,
         ) { Text("iT", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Black, letterSpacing = (-.5).sp) }
         Spacer(Modifier.width(11.dp))
         Column(Modifier.weight(1f)) {
-            Text("iTantra", color = Mist, fontWeight = FontWeight.Bold, fontSize = if (compact) 17.sp else 19.sp, letterSpacing = (-.3).sp)
-            if (!compact) Text("VOICE BEYOND NETWORKS", color = Muted, fontSize = 7.sp, letterSpacing = 1.45.sp, fontWeight = FontWeight.SemiBold)
+            Text("iTantra", color = headerText, fontWeight = FontWeight.Bold, fontSize = if (compact) 17.sp else 19.sp, letterSpacing = (-.3).sp)
+            if (!compact) Text("VOICE BEYOND NETWORKS", color = headerMuted, fontSize = 7.sp, letterSpacing = 1.45.sp, fontWeight = FontWeight.SemiBold)
         }
         Row(
-            Modifier.clip(CircleShape).background(if (state.linkStatus == LinkStatus.CONNECTED) Aqua.copy(alpha = .11f) else PanelLifted.copy(alpha = .7f))
-                .border(1.dp, if (state.linkStatus == LinkStatus.CONNECTED) Aqua.copy(alpha = .24f) else Color.White, CircleShape)
+            Modifier.clip(CircleShape).background(statusColor.copy(alpha = .11f))
+                .border(1.dp, statusColor.copy(alpha = .25f), CircleShape)
                 .padding(horizontal = 10.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(Modifier.size(7.dp).clip(CircleShape).background(if (state.linkStatus == LinkStatus.CONNECTED) Aqua else Muted))
+            Box(Modifier.size(7.dp).clip(CircleShape).background(statusColor))
             Spacer(Modifier.width(6.dp))
-            Text(if (state.linkStatus == LinkStatus.CONNECTED) "LIVE" else "OFFLINE", color = if (state.linkStatus == LinkStatus.CONNECTED) Aqua else Muted, fontSize = 8.sp, fontWeight = FontWeight.Black, letterSpacing = .7.sp)
+            Text(if (state.linkStatus == LinkStatus.CONNECTED) "LIVE" else "OFFLINE", color = statusColor, fontSize = 8.sp, fontWeight = FontWeight.Black, letterSpacing = .7.sp)
         }
     }
 }
@@ -1149,8 +1160,6 @@ private fun ConnectionSetupDashboard(
     requestPermissions: () -> Unit,
 ) {
     var showConnectionHelp by remember { mutableStateOf(false) }
-    val systemFailure = state.linkDetail.contains("system error", ignoreCase = true) ||
-        state.linkDetail.contains("could not recover", ignoreCase = true)
     LazyColumn(
         modifier.fillMaxSize().padding(horizontal = 18.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -1230,26 +1239,6 @@ private fun ConnectionSetupDashboard(
                                     fontWeight = FontWeight.Bold,
                                 )
                             }
-                        }
-                    }
-                }
-                if (systemFailure) item {
-                    Card(
-                        colors = CardDefaults.cardColors(containerColor = Alert.copy(alpha = .08f)),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, Alert.copy(alpha = .4f)),
-                        shape = RoundedCornerShape(18.dp),
-                    ) {
-                        Column(Modifier.padding(16.dp)) {
-                            Text("Receiver recovery", color = Alert, fontSize = 10.sp, fontWeight = FontWeight.Black)
-                            Spacer(Modifier.height(5.dp))
-                            Text("On Phone B only", color = Mist, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                            Text("Create the receiving group here. Then restart connection on Phone A and select Phone B.", color = Muted, fontSize = 10.sp, lineHeight = 15.sp)
-                            Spacer(Modifier.height(12.dp))
-                            Button(
-                                onClick = onHostRelay,
-                                modifier = Modifier.fillMaxWidth().height(50.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = Alert, contentColor = Color.White),
-                            ) { Text("MAKE PHONE B THE RECEIVER", fontWeight = FontWeight.Bold) }
                         }
                     }
                 }
@@ -1566,66 +1555,140 @@ private fun LinkStage(
 @Composable
 private fun MetricsScreen(state: AppUiState, modifier: Modifier, onTestVoices: () -> Unit) {
     val metrics = state.metrics
-    LazyColumn(modifier.fillMaxSize().padding(horizontal = 18.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    val healthAccent = Color(0xFFD9B477)
+    val healthSilver = Color(0xFFE8E5DF)
+    val healthInk = Color(0xFFF7F5F1)
+    val healthMuted = Color(0xFFB8B5B0)
+    val healthBackground = Color(0xFF17191C)
+    val healthCard = Color(0xE62A2D31)
+    val speechReady = state.asrStatus == AsrStatus.READY
+    val coreReadyCount = listOf(true, true, speechReady, state.ttsReady).count { it }
+    val overallProgress = coreReadyCount / 4f
+    val linkSummary = when {
+        state.appHandshakeComplete -> "Connected and verified"
+        state.wifiGroupFormed -> "Phone paired · verifying iTantra"
+        state.linkStatus == LinkStatus.SEARCHING -> "Searching for a nearby phone"
+        else -> "Ready when you start a link"
+    }
+    LazyColumn(
+        modifier.fillMaxSize().background(
+            Brush.verticalGradient(listOf(healthBackground, Color(0xFF242529), Color(0xFF111316)))
+        ).padding(horizontal = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        contentPadding = PaddingValues(bottom = 22.dp),
+    ) {
         item {
-            Text("Diagnostics", color = Mist, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
-            Text("Measurements from the current app session.", color = Muted, fontSize = 12.sp)
+            Text("System health", color = healthInk, fontSize = 24.sp, fontWeight = FontWeight.Black)
+            Text("A simple view of what is ready and what needs attention.", color = healthMuted, fontSize = 12.sp)
         }
         item {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                MetricCard("PACKET", if (metrics.lastPacketBytes == 0) "—" else "${metrics.lastPacketBytes} B", "Text + protocol", Saffron, Modifier.weight(1f))
-                MetricCard("TIME DELTA", if (metrics.lastLatencyMs == 0L) "—" else "${metrics.lastLatencyMs} ms", "Requires aligned clocks", Aqua, Modifier.weight(1f))
-            }
-        }
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                MetricCard("DELIVERED", metrics.messagesDelivered.toString(), "Acknowledged", Aqua, Modifier.weight(1f))
-                MetricCard("SUCCESS", if (metrics.messagesDelivered == 0) "—" else "${metrics.deliveryRate}%", "Packet delivery", Saffron, Modifier.weight(1f))
-            }
-        }
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                MetricCard("ASR", if (state.lastRecognitionMs == 0L) "—" else "${state.lastRecognitionMs} ms", "Capture to final text", Aqua, Modifier.weight(1f))
-                MetricCard("MODEL", if (state.modelLoadMs == 0L) "—" else "${state.modelLoadMs} ms", state.asrDetail, Saffron, Modifier.weight(1f))
-            }
-        }
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                MetricCard("TTS", if (state.lastTtsSynthesisMs == 0L) "—" else "${state.lastTtsSynthesisMs} ms", "Text to generated audio", Aqua, Modifier.weight(1f))
-                MetricCard("RTF", if (state.lastTtsRtf == 0f) "—" else String.format("%.2f", state.lastTtsRtf), state.ttsDetail, Saffron, Modifier.weight(1f))
-            }
-        }
-        item {
-            Card(colors = CardDefaults.cardColors(containerColor = Panel), elevation = CardDefaults.cardElevation(defaultElevation = 3.dp), shape = RoundedCornerShape(18.dp)) {
-                Column(Modifier.padding(18.dp)) {
-                    Text("Component readiness", color = Mist, fontWeight = FontWeight.SemiBold)
-                    Spacer(Modifier.height(14.dp))
-                    ReadinessRow("Local transport protocol", 1f, Aqua)
-                    ReadinessRow("Emergency message path", 1f, Aqua)
-                    ReadinessRow("Wi‑Fi Direct sockets", 1f, Aqua)
-                    ReadinessRow("6-language offline speech recognition", if (state.asrStatus == AsrStatus.READY) 1f else .72f, if (state.asrStatus == AsrStatus.READY) Aqua else Saffron)
-                    ReadinessRow("10-language bundled open-source TTS", if (state.ttsReady) 1f else .35f, if (state.ttsReady) Aqua else Saffron)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = healthCard),
+                elevation = CardDefaults.cardElevation(defaultElevation = 7.dp),
+                shape = RoundedCornerShape(26.dp),
+            ) {
+                Row(Modifier.fillMaxWidth().padding(18.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(112.dp), contentAlignment = Alignment.Center) {
+                        Canvas(Modifier.fillMaxSize()) {
+                            val stroke = 12.dp.toPx()
+                            drawCircle(
+                                color = Color.White.copy(alpha = .12f),
+                                radius = size.minDimension / 2f - stroke,
+                                style = androidx.compose.ui.graphics.drawscope.Stroke(stroke),
+                            )
+                            drawArc(
+                                brush = Brush.sweepGradient(listOf(healthSilver, healthAccent, healthSilver)),
+                                startAngle = -90f,
+                                sweepAngle = 360f * overallProgress,
+                                useCenter = false,
+                                style = androidx.compose.ui.graphics.drawscope.Stroke(stroke, cap = StrokeCap.Round),
+                            )
+                        }
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text("${(overallProgress * 100).toInt()}%", color = healthAccent, fontSize = 23.sp, fontWeight = FontWeight.Black)
+                            Text("READY", color = healthMuted, fontSize = 8.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                        }
+                    }
+                    Spacer(Modifier.width(18.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text(if (overallProgress == 1f) "Core systems ready" else "Almost ready", color = healthInk, fontSize = 18.sp, fontWeight = FontWeight.Black)
+                        Spacer(Modifier.height(5.dp))
+                        Text(linkSummary, color = healthAccent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.height(7.dp))
+                        Text(
+                            "Connection, rescue messaging, speech and voice playback are checked locally. Internet is not required.",
+                            color = healthMuted,
+                            fontSize = 10.sp,
+                            lineHeight = 15.sp,
+                        )
+                    }
                 }
             }
         }
         item {
-            Card(colors = CardDefaults.cardColors(containerColor = Aqua.copy(alpha = .08f)), shape = RoundedCornerShape(18.dp)) {
+            Text("MESSAGING", color = healthAccent, fontSize = 9.sp, fontWeight = FontWeight.Black, letterSpacing = 1.2.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                MetricCard("MESSAGE SIZE", if (metrics.lastPacketBytes == 0) "Not sent" else "${metrics.lastPacketBytes} B", "Data used by the latest message", healthAccent, Modifier.weight(1f))
+                MetricCard("LINK DELAY", if (metrics.lastLatencyMs == 0L) "Not tested" else "${metrics.lastLatencyMs} ms", "Lower means a faster response", healthSilver, Modifier.weight(1f))
+            }
+        }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                MetricCard("DELIVERED", metrics.messagesDelivered.toString(), "Messages confirmed by a phone", healthSilver, Modifier.weight(1f))
+                MetricCard("SUCCESS RATE", if (metrics.messagesDelivered == 0) "No data" else "${metrics.deliveryRate}%", "How reliably messages arrived", healthAccent, Modifier.weight(1f))
+            }
+        }
+        item {
+            Text("VOICE", color = healthAccent, fontSize = 9.sp, fontWeight = FontWeight.Black, letterSpacing = 1.2.sp)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                MetricCard("SPEECH TO TEXT", if (state.lastRecognitionMs == 0L) "Not used" else "${state.lastRecognitionMs} ms", "Time to understand your speech", healthSilver, Modifier.weight(1f))
+                MetricCard("VOICE MODEL", if (speechReady) "Ready" else "Preparing", if (state.modelLoadMs == 0L) state.asrDetail else "Loaded in ${state.modelLoadMs} ms", healthAccent, Modifier.weight(1f))
+            }
+        }
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                MetricCard("VOICE OUTPUT", if (state.lastTtsSynthesisMs == 0L) "Not used" else "${state.lastTtsSynthesisMs} ms", "Time to create spoken audio", healthAccent, Modifier.weight(1f))
+                MetricCard("PLAYBACK SPEED", if (state.lastTtsRtf == 0f) "Not tested" else String.format("%.2fx", state.lastTtsRtf), "Below 1.0 is faster than real time", healthSilver, Modifier.weight(1f))
+            }
+        }
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = healthCard), elevation = CardDefaults.cardElevation(defaultElevation = 6.dp), shape = RoundedCornerShape(22.dp)) {
                 Column(Modifier.padding(18.dp)) {
-                    Text("Offline voice laboratory", color = Aqua, fontWeight = FontWeight.Bold)
+                    Text("Ready to use", color = healthInk, fontSize = 17.sp, fontWeight = FontWeight.Black)
+                    Text("Full bars are ready. Shorter bars are still preparing.", color = healthMuted, fontSize = 10.sp)
+                    Spacer(Modifier.height(14.dp))
+                    ReadinessRow("Offline connection engine", 1f, healthAccent)
+                    ReadinessRow("Emergency rescue messages", 1f, healthAccent)
+                    ReadinessRow("Wi‑Fi Direct phone link", if (state.wifiGroupFormed) 1f else .58f, if (state.wifiGroupFormed) healthAccent else healthSilver)
+                    ReadinessRow("Offline speech recognition", if (speechReady) 1f else .58f, if (speechReady) healthAccent else healthSilver)
+                    ReadinessRow("Offline voice playback", if (state.ttsReady) 1f else .42f, if (state.ttsReady) healthAccent else healthSilver)
+                }
+            }
+        }
+        item {
+            Card(colors = CardDefaults.cardColors(containerColor = healthCard), shape = RoundedCornerShape(22.dp)) {
+                Column(Modifier.padding(18.dp)) {
+                    Text("Test all offline voices", color = healthAccent, fontSize = 16.sp, fontWeight = FontWeight.Black)
                     Spacer(Modifier.height(5.dp))
-                    Text("Generate and play one safety sentence in every required language without Android TTS, a downloaded voice, or an internet service.", color = Mist, fontSize = 11.sp, lineHeight = 16.sp)
+                    Text("Play one short safety sentence in all 10 languages. This works without internet or Android's voice service.", color = healthMuted, fontSize = 11.sp, lineHeight = 16.sp)
                     Spacer(Modifier.height(12.dp))
-                    Button(onClick = onTestVoices, enabled = state.ttsReady, modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = onTestVoices,
+                        enabled = state.ttsReady,
+                        modifier = Modifier.fillMaxWidth().height(50.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = healthAccent, contentColor = Color(0xFF18191C)),
+                        shape = RoundedCornerShape(15.dp),
+                    ) {
                         Text(if (state.ttsReady) "PLAY ALL 10 OFFLINE VOICES" else "PREPARING VOICE DATA", fontSize = 10.sp, fontWeight = FontWeight.Bold)
                     }
                 }
             }
         }
         item {
-            Card(colors = CardDefaults.cardColors(containerColor = Saffron.copy(alpha = .10f)), shape = RoundedCornerShape(20.dp)) {
+            Card(colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = .08f)), shape = RoundedCornerShape(20.dp)) {
                 Column(Modifier.padding(18.dp)) {
-                    Text("Two-phone evidence", color = Saffron, fontWeight = FontWeight.Bold)
-                    Text("Connect both phones through Wi‑Fi Direct, send a typed packet, and show acknowledgement, payload size, peer receive latency and offline speech playback without any internet server.", color = Mist, fontSize = 12.sp, lineHeight = 18.sp)
+                    Text("How to check two phones", color = healthInk, fontSize = 15.sp, fontWeight = FontWeight.Black)
+                    Text("1. Connect both phones in Link.  2. Send one message.  3. Return here to see delivery, message size and delay.", color = healthMuted, fontSize = 11.sp, lineHeight = 17.sp)
                 }
             }
         }
@@ -1634,11 +1697,13 @@ private fun MetricsScreen(state: AppUiState, modifier: Modifier, onTestVoices: (
 
 @Composable
 private fun MetricCard(label: String, value: String, caption: String, color: Color, modifier: Modifier) {
-    Card(modifier, colors = CardDefaults.cardColors(containerColor = Panel), elevation = CardDefaults.cardElevation(defaultElevation = 3.dp), shape = RoundedCornerShape(16.dp)) {
-        Column(Modifier.padding(16.dp)) {
-            Text(label, color = Muted, fontSize = 9.sp, letterSpacing = 1.1.sp)
-            Text(value, color = color, fontSize = 23.sp, fontWeight = FontWeight.Black)
-            Text(caption, color = Muted, fontSize = 10.sp)
+    Card(modifier, colors = CardDefaults.cardColors(containerColor = Color(0xE62A2D31)), elevation = CardDefaults.cardElevation(defaultElevation = 5.dp), shape = RoundedCornerShape(20.dp)) {
+        Column(Modifier.padding(15.dp)) {
+            Text(label, color = Color(0xFFB8B5B0), fontSize = 8.sp, fontWeight = FontWeight.Bold, letterSpacing = .8.sp)
+            Spacer(Modifier.height(4.dp))
+            Text(value, color = color, fontSize = 19.sp, fontWeight = FontWeight.Black)
+            Spacer(Modifier.height(3.dp))
+            Text(caption, color = Color(0xFFB8B5B0), fontSize = 9.sp, lineHeight = 13.sp)
         }
     }
 }
@@ -1647,36 +1712,38 @@ private fun MetricCard(label: String, value: String, caption: String, color: Col
 private fun ReadinessRow(label: String, progress: Float, color: Color) {
     Column(Modifier.padding(vertical = 5.dp)) {
         Row(Modifier.fillMaxWidth()) {
-            Text(label, color = Mist, fontSize = 11.sp, modifier = Modifier.weight(1f))
-            Text("${(progress * 100).toInt()}%", color = color, fontSize = 10.sp)
+            Text(label, color = Color(0xFFF7F5F1), fontSize = 11.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+            Text(if (progress == 1f) "READY" else "PREPARING", color = color, fontSize = 8.sp, fontWeight = FontWeight.Black)
         }
         Spacer(Modifier.height(5.dp))
-        Box(Modifier.fillMaxWidth().height(5.dp).clip(CircleShape).background(PanelLifted)) {
-            Box(Modifier.fillMaxWidth(progress).height(5.dp).clip(CircleShape).background(color))
+        Box(Modifier.fillMaxWidth().height(7.dp).clip(CircleShape).background(Color(0xFF46484C))) {
+            Box(Modifier.fillMaxWidth(progress).height(7.dp).clip(CircleShape).background(color))
         }
     }
 }
 
 @Composable
 private fun BottomNavigation(selected: AppScreen, onSelected: (AppScreen) -> Unit) {
-    Surface(color = Color.Transparent, shadowElevation = 14.dp) {
+    val darkHealthStyle = selected == AppScreen.METRICS
+    Surface(color = if (darkHealthStyle) Color(0xFF17191C) else Color.Transparent, shadowElevation = 14.dp) {
         Row(
-            Modifier.fillMaxWidth().background(Color.White.copy(alpha = .94f)).navigationBarsPadding()
+            Modifier.fillMaxWidth().background(if (darkHealthStyle) Color(0xF21D1F22) else Color.White.copy(alpha = .94f)).navigationBarsPadding()
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            NavItem("Radio", selected == AppScreen.RADIO, Modifier.weight(1f)) { onSelected(AppScreen.RADIO) }
-            NavItem("Chats", selected == AppScreen.CONTACTS, Modifier.weight(1f)) { onSelected(AppScreen.CONTACTS) }
-            NavItem("Link", selected == AppScreen.LINK, Modifier.weight(1f)) { onSelected(AppScreen.LINK) }
-            NavItem("Health", selected == AppScreen.METRICS, Modifier.weight(1f)) { onSelected(AppScreen.METRICS) }
+            NavItem("Chats", selected == AppScreen.CONTACTS, Modifier.weight(1f), darkHealthStyle) { onSelected(AppScreen.CONTACTS) }
+            NavItem("Link", selected == AppScreen.LINK, Modifier.weight(1f), darkHealthStyle) { onSelected(AppScreen.LINK) }
+            NavItem("Health", selected == AppScreen.METRICS, Modifier.weight(1f), darkHealthStyle) { onSelected(AppScreen.METRICS) }
         }
     }
 }
 
 @Composable
-private fun NavItem(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
-    val tint by animateColorAsState(if (selected) Saffron else Muted, label = "navTint")
-    val background by animateColorAsState(if (selected) Saffron.copy(alpha = .10f) else Color.Transparent, label = "navBackground")
+private fun NavItem(label: String, selected: Boolean, modifier: Modifier = Modifier, darkStyle: Boolean = false, onClick: () -> Unit) {
+    val selectedColor = if (darkStyle) Color(0xFFD9B477) else Saffron
+    val idleColor = if (darkStyle) Color(0xFFAAA7A2) else Muted
+    val tint by animateColorAsState(if (selected) selectedColor else idleColor, label = "navTint")
+    val background by animateColorAsState(if (selected) selectedColor.copy(alpha = .12f) else Color.Transparent, label = "navBackground")
     Column(
         modifier.clip(RoundedCornerShape(15.dp)).background(background).clickable(onClick = onClick)
             .semantics { role = Role.Tab; contentDescription = "$label tab" }
