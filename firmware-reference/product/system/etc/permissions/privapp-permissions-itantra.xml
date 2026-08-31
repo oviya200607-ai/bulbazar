@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Reference OEM allowlist. The current relay intentionally uses public Android APIs and
+  requests no signature-only privilege. Keep this file so an OEM can review and explicitly
+  allow only future privileged permissions instead of granting broad platform access.
+-->
+<permissions>
+    <privapp-permissions package="org.itantra.relay" />
+</permissions>

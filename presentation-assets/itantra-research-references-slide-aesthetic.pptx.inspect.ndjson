@@ -1,0 +1,35 @@
+{"kind":"deck","id":"pr/itqj1l","name":"Deck"}
+{"kind":"layout","layoutId":"8c2c5977-b385-43b5-82da-cf92d806d57d","name":"Master","type":"master"}
+{"kind":"layout","layoutId":"ef1ae628-a44a-4947-9412-1e7ae9f74832","name":"Title Slide","type":"title"}
+{"kind":"slide","id":"sl/9dhd4p","slide":1,"title":"VOICE  →  MEANING  →  TINY PACKET  →  LOCAL VOICE","textShapes":19}
+{"kind":"shape","id":"sh/e5wj2t87","slide":1,"name":"hero-wash","bbox":[38,112,606,332]}
+{"kind":"shape","id":"sh/oby183q9","slide":1,"name":"hero-caption-band","bbox":[70,376,540,52]}
+{"kind":"textbox","id":"sh/pw7218ru","slide":1,"name":"hero-caption","text":"VOICE  →  MEANING  →  TINY PACKET  →  LOCAL VOICE","textPreview":"VOICE  →  MEANING  →  TINY PACKET  →  LOCAL VOICE","textChars":49,"textLines":1,"bbox":[88,389,505,28]}
+{"kind":"textbox","id":"sh/29wj6t8j","slide":1,"name":"eyebrow","text":"THE RESEARCH QUESTION","textPreview":"THE RESEARCH QUESTION","textChars":21,"textLines":1,"bbox":[690,120,500,26]}
+{"kind":"textbox","id":"sh/na5kzy9o","slide":1,"name":"question","text":"Can meaning travel farther\nthan bandwidth-heavy voice?","textPreview":"Can meaning travel farther | than bandwidth-heavy voice?","textChars":54,"textLines":2,"bbox":[688,150,520,82]}
+{"kind":"shape","id":"sh/czy1c3ql","slide":1,"name":"accent-01","bbox":[690,254,6,65]}
+{"kind":"textbox","id":"sh/x07258r6","slide":1,"name":"num-01","text":"01","textPreview":"01","textChars":2,"textLines":1,"bbox":[710,252,48,25]}
+{"kind":"textbox","id":"sh/1sjadgf2","slide":1,"name":"head-01","text":"Offline Indic intelligence","textPreview":"Offline Indic intelligence","textChars":26,"textLines":1,"bbox":[758,251,435,27]}
+{"kind":"textbox","id":"sh/07atkbeh","slide":1,"name":"body-01","text":"STT, translation and TTS run locally; selected language packs load on demand.","textPreview":"STT, translation and TTS run locally; selected language packs load on demand.","textChars":77,"textLines":1,"bbox":[710,280,486,44]}
+{"kind":"shape","id":"sh/z61sb6xw","slide":1,"name":"rule-01","bbox":[710,329,486,1]}
+{"kind":"shape","id":"sh/e58bi1wb","slide":1,"name":"accent-02","bbox":[690,346,6,65]}
+{"kind":"textbox","id":"sh/9wjahgfy","slide":1,"name":"num-02","text":"02","textPreview":"02","textChars":2,"textLines":1,"bbox":[710,344,48,25]}
+{"kind":"textbox","id":"sh/ovatovet","slide":1,"name":"head-02","text":"Semantic packet design","textPreview":"Semantic packet design","textChars":22,"textLines":1,"bbox":[758,343,435,27]}
+{"kind":"textbox","id":"sh/nu1sfqx8","slide":1,"name":"body-02","text":"Send text + language + priority metadata instead of continuously streaming audio.","textPreview":"Send text + language + priority metadata instead of continuously streaming audio.","textChars":81,"textLines":1,"bbox":[710,372,486,44]}
+{"kind":"shape","id":"sh/mtsbmlwn","slide":1,"name":"rule-02","bbox":[710,421,486,1]}
+{"kind":"shape","id":"sh/p0za5wfu","slide":1,"name":"accent-03","bbox":[690,438,6,65]}
+{"kind":"textbox","id":"sh/4zq9cre9","slide":1,"name":"num-03","text":"03","textPreview":"03","textChars":2,"textLines":1,"bbox":[710,436,48,25]}
+{"kind":"textbox","id":"sh/gvu18vqh","slide":1,"name":"head-03","text":"Transport-independent delivery","textPreview":"Transport-independent delivery","textChars":30,"textLines":1,"bbox":[758,435,435,27]}
+{"kind":"textbox","id":"sh/hw32h0r2","slide":1,"name":"body-03","text":"The same packet can use Wi-Fi Direct, Bluetooth or an external LoRa link.","textPreview":"The same packet can use Wi-Fi Direct, Bluetooth or an external LoRa link.","textChars":73,"textLines":1,"bbox":[710,464,486,44]}
+{"kind":"shape","id":"sh/utcj6l8b","slide":1,"name":"survey","bbox":[38,470,338,182]}
+{"kind":"textbox","id":"sh/fulkfq9w","slide":1,"name":"survey-kicker","text":"FIELD SURVEY","textPreview":"FIELD SURVEY","textChars":12,"textLines":1,"bbox":[62,487,250,27]}
+{"kind":"textbox","id":"sh/4je1cvqd","slide":1,"name":"survey-plus","text":"+","textPreview":"+","textChars":1,"textLines":1,"bbox":[62,521,70,52]}
+{"kind":"textbox","id":"sh/pkn2l0ry","slide":1,"name":"survey-copy","text":"Add your real interview photo here","textPreview":"Add your real interview photo here","textChars":34,"textLines":1,"bbox":[126,527,215,27]}
+{"kind":"textbox","id":"sh/2xwja58n","slide":1,"name":"survey-meta","text":"Location  ·  participants  ·  key finding","textPreview":"Location  ·  participants  ·  key finding","textChars":41,"textLines":1,"bbox":[62,596,275,28]}
+{"kind":"textbox","id":"sh/3y5kjq98","slide":1,"name":"journey-title","text":"RESEARCH → GAP → INSIGHT → PROTOTYPE","textPreview":"RESEARCH → GAP → INSIGHT → PROTOTYPE","textChars":36,"textLines":1,"bbox":[414,485,788,31]}
+{"kind":"textbox","id":"sh/cnelgfqp","slide":1,"name":"journey-copy","text":"Research converges on one design principle: transmit meaning, then reconstruct speech locally in the receiver’s language.","textPreview":"Research converges on one design principle: transmit meaning, then reconstruct speech locally in the receiver’s language.","textChars":121,"textLines":1,"bbox":[414,526,760,48]}
+{"kind":"shape","id":"sh/don2pkra","slide":1,"name":"source-line","bbox":[414,586,788,2]}
+{"kind":"textbox","id":"sh/ni94fetc","slide":1,"name":"sources","text":"REFERENCES   01  AI4Bharat IndicTrans2    02  Vosk Offline ASR    03  Sherpa-ONNX Android    04  Android Wi-Fi Direct / Bluetooth","textPreview":"REFERENCES   01  AI4Bharat IndicTrans2    02  Vosk Offline ASR    03  Sherpa-ONNX Android    04  Android Wi-Fi Direct / Bluetooth","textChars":129,"textLines":1,"bbox":[414,602,788,38]}
+{"kind":"image","id":"im/s3el07ah","slide":1,"name":"","alt":"Original SIH slide background supplied by the user","bbox":[0,0,1280,720]}
+{"kind":"image","id":"im/q1w3yxsb","slide":1,"name":"","alt":"Voice compressed into a semantic packet and reconstructed on another phone","bbox":[52,126,578,270]}
+{"kind":"notes","id":"nt/9dhd4p","slide":1,"text":"[Sources]\n- https://github.com/AI4Bharat/IndicTrans2\n- https://alphacephei.com/vosk/android\n- https://k2-fsa.github.io/sherpa/onnx/android/build-sherpa-onnx.html\n- https://developer.android.com/develop/connectivity/wifi/wifip2p\n- https://developer.android.com/develop/connectivity/bluetooth/connect-bluetooth-devices\n- User-provided slide background: C:/Users/ampar/AppData/Local/Temp/codex-clipboard-19e78165-9a71-4489-bffa-ddad035b5a32.png\n- AI-generated editorial visual created for this slide: Z:/26173/presentation-assets/assets/itantra-semantic-voice-visual.png\n[/Sources]"}

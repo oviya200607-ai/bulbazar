@@ -1,0 +1,16 @@
+.gradle/
+.kotlin/
+.idea/
+local.properties
+**/build/
+captures/
+*.iml
+.tools/
+.tmp-*/
+tmp/
+downloads/
+artifacts/
+*.apk
+*.aab
+*.log
+sony_logcat*.txt

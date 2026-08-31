@@ -1,0 +1,11 @@
+// AOSP product integration reference. Copy the release APK here as ITantraRelay.apk.
+android_app_import {
+    name: "ITantraRelay",
+    apk: "ITantraRelay.apk",
+    privileged: true,
+    presigned: true,
+    dex_preopt: {
+        enabled: true,
+    },
+    product_specific: false,
+}

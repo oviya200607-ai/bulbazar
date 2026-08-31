@@ -1,0 +1,22 @@
+package org.itantra.app.transport
+
+/** Selects the actual Wi-Fi Direct Group Owner when group members are also visible. */
+internal object RescuePeerSelector {
+    fun rank(
+        candidates: Collection<DirectPeer>,
+        trustedName: String?,
+        trustFresh: Boolean,
+    ): List<DirectPeer> = candidates.sortedByDescending { peer ->
+        var score = when (peer.state) {
+            DirectPeerState.CONNECTED -> 1_000
+            DirectPeerState.AVAILABLE -> 400
+            else -> 0
+        }
+        // A client must join the existing Group Owner, never another survivor
+        // already attached to that group.
+        if (peer.isGroupOwner) score += 4_000
+        if (trustFresh && peer.name == trustedName) score += 800
+        if (peer.name.contains("relay", ignoreCase = true)) score += 300
+        score
+    }
+}
