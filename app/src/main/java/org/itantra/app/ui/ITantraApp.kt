@@ -136,13 +136,13 @@ fun ITantraApp(
 
     Box(
         Modifier.fillMaxSize().background(
-            Brush.linearGradient(listOf(Color(0xFFF8FAFD), Color(0xFFEAF1FA), Color(0xFFF7F8FB)))
+            Brush.linearGradient(listOf(Color(0xFF101216), Color(0xFF24262B), Color(0xFF111316)))
         )
     ) {
         Canvas(Modifier.fillMaxSize()) {
             drawCircle(
                 brush = Brush.radialGradient(
-                    colors = listOf(Color(0x1F2F65D9), Color.Transparent),
+                    colors = listOf(Saffron.copy(alpha = .17f), Color.Transparent),
                     center = androidx.compose.ui.geometry.Offset(size.width * .92f, size.height * .16f),
                     radius = size.width * .58f,
                 ),
@@ -151,7 +151,7 @@ fun ITantraApp(
             )
             drawCircle(
                 brush = Brush.radialGradient(
-                    colors = listOf(Color(0x18159A88), Color.Transparent),
+                    colors = listOf(Color.White.copy(alpha = .08f), Color.Transparent),
                     center = androidx.compose.ui.geometry.Offset(size.width * .05f, size.height * .72f),
                     radius = size.width * .52f,
                 ),
@@ -325,12 +325,8 @@ private fun ConversationScreen(
 @Composable
 private fun AppHeader(state: AppUiState) {
     val compact = LocalConfiguration.current.screenHeightDp < 700
-    val darkHealthStyle = state.screen == AppScreen.METRICS
-    val headerBackground = if (darkHealthStyle) Color(0xF21D1F22) else Color.White.copy(alpha = .72f)
-    val headerText = if (darkHealthStyle) Color(0xFFF7F5F1) else Mist
-    val headerMuted = if (darkHealthStyle) Color(0xFFB8B5B0) else Muted
-    val statusColor = if (darkHealthStyle && state.linkStatus == LinkStatus.CONNECTED) Color(0xFFD9B477)
-        else if (state.linkStatus == LinkStatus.CONNECTED) Aqua else headerMuted
+    val headerBackground = Color(0xE61D1F22)
+    val statusColor = if (state.linkStatus == LinkStatus.CONNECTED) Aqua else Muted
     Row(
         modifier = Modifier.fillMaxWidth().background(headerBackground).statusBarsPadding()
             .padding(horizontal = 18.dp, vertical = if (compact) 9.dp else 12.dp),
@@ -340,16 +336,15 @@ private fun AppHeader(state: AppUiState) {
             Modifier.size(if (compact) 34.dp else 40.dp).shadow(8.dp, RoundedCornerShape(13.dp))
                 .clip(RoundedCornerShape(13.dp)).background(
                     Brush.linearGradient(
-                        if (darkHealthStyle) listOf(Color(0xFF70675A), Color(0xFFD9B477))
-                        else listOf(Saffron, Color(0xFF6689EE))
+                        listOf(Color(0xFF70675A), Saffron)
                     )
                 ),
             contentAlignment = Alignment.Center,
         ) { Text("iT", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Black, letterSpacing = (-.5).sp) }
         Spacer(Modifier.width(11.dp))
         Column(Modifier.weight(1f)) {
-            Text("iTantra", color = headerText, fontWeight = FontWeight.Bold, fontSize = if (compact) 17.sp else 19.sp, letterSpacing = (-.3).sp)
-            if (!compact) Text("VOICE BEYOND NETWORKS", color = headerMuted, fontSize = 7.sp, letterSpacing = 1.45.sp, fontWeight = FontWeight.SemiBold)
+            Text("iTantra", color = Mist, fontWeight = FontWeight.Bold, fontSize = if (compact) 17.sp else 19.sp, letterSpacing = (-.3).sp)
+            if (!compact) Text("VOICE BEYOND NETWORKS", color = Muted, fontSize = 7.sp, letterSpacing = 1.45.sp, fontWeight = FontWeight.SemiBold)
         }
         Row(
             Modifier.clip(CircleShape).background(statusColor.copy(alpha = .11f))
@@ -426,7 +421,7 @@ private fun RecipientBanner(state: AppUiState, onOpenContacts: () -> Unit) {
     val privateRecipient = state.selectedContactId != null
     Row(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).clickable(onClick = onOpenContacts)
-            .background(Color.White.copy(alpha = .62f)).border(1.dp, PanelLifted, RoundedCornerShape(10.dp))
+            .background(Panel).border(1.dp, Color.White.copy(alpha = .13f), RoundedCornerShape(10.dp))
             .padding(horizontal = 13.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -523,7 +518,7 @@ private fun RadioEmptyState(state: AppUiState, modifier: Modifier) {
 private fun LanguageRoute(source: LanguageOption, target: LanguageOption, onSource: () -> Unit, onTarget: () -> Unit) {
     Row(
         Modifier.fillMaxWidth().shadow(3.dp, RoundedCornerShape(14.dp)).clip(RoundedCornerShape(14.dp))
-            .background(Panel).border(1.dp, Color.White, RoundedCornerShape(14.dp)),
+            .background(Panel).border(1.dp, Color.White.copy(alpha = .14f), RoundedCornerShape(14.dp)),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         LanguageField("INPUT", source, Modifier.weight(1f), onSource)
@@ -551,7 +546,7 @@ private fun ModeSelector(mode: ConversationMode, enabled: Boolean, onMode: (Conv
 
 @Composable
 private fun ModeOption(label: String, selected: Boolean, enabled: Boolean, modifier: Modifier, onClick: () -> Unit) {
-    val background by animateColorAsState(if (selected) Color.White else Color.Transparent, tween(220), label = "modeBackground")
+    val background by animateColorAsState(if (selected) Saffron.copy(alpha = .17f) else Color.Transparent, tween(220), label = "modeBackground")
     val foreground by animateColorAsState(if (selected) Mist else Muted, tween(220), label = "modeForeground")
     Box(
         modifier.clip(RoundedCornerShape(7.dp)).clickable(enabled = enabled, onClick = onClick).alpha(if (enabled) 1f else .55f)
@@ -693,7 +688,7 @@ private fun Composer(
     val haptic = LocalHapticFeedback.current
     val talkCorner by animateDpAsState(if (state.isHoldingToTalk) 31.dp else 16.dp, spring(), label = "talkCorner")
     val talkScale by animateFloatAsState(if (state.isHoldingToTalk) .97f else 1f, spring(), label = "talkScale")
-    val talkColor by animateColorAsState(if (state.isHoldingToTalk) Saffron else Color.White.copy(alpha = .90f), tween(180), label = "talkColor")
+    val talkColor by animateColorAsState(if (state.isHoldingToTalk) Saffron else Panel, tween(180), label = "talkColor")
     val talkShape = RoundedCornerShape(talkCorner)
     val talkInteraction = if (state.mode == ConversationMode.CONTINUOUS) {
         Modifier.clickable {
@@ -720,7 +715,7 @@ private fun Composer(
                 shape = RoundedCornerShape(10.dp),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = Saffron.copy(alpha = .45f),
-                    unfocusedBorderColor = Color.White,
+                    unfocusedBorderColor = Color.White.copy(alpha = .16f),
                     cursorColor = Saffron,
                     focusedContainerColor = Panel,
                     unfocusedContainerColor = Panel,
@@ -741,14 +736,14 @@ private fun Composer(
         Row(horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
             Button(
                 onClick = onEmergency,
-                colors = ButtonDefaults.buttonColors(containerColor = Color.White.copy(alpha = .90f), contentColor = Alert),
+                colors = ButtonDefaults.buttonColors(containerColor = PanelLifted.copy(alpha = .78f), contentColor = Alert),
                 modifier = Modifier.height(62.dp).shadow(3.dp, RoundedCornerShape(16.dp)).border(1.dp, Alert.copy(alpha = .16f), RoundedCornerShape(16.dp)).semantics { contentDescription = "Open emergency priority messages" },
                 shape = RoundedCornerShape(16.dp),
             ) { Text("SOS", fontWeight = FontWeight.Black) }
             Box(
                 modifier = Modifier.weight(1f).height(62.dp).graphicsLayer { scaleX = talkScale; scaleY = talkScale }
                     .shadow(if (state.isHoldingToTalk) 10.dp else 3.dp, talkShape).clip(talkShape)
-                    .background(talkColor).border(1.dp, if (state.isHoldingToTalk) Saffron else Color.White, talkShape)
+                    .background(talkColor).border(1.dp, if (state.isHoldingToTalk) Saffron else Color.White.copy(alpha = .16f), talkShape)
                     .semantics {
                         role = Role.Button
                         contentDescription = when {
@@ -855,7 +850,7 @@ private fun ContactsScreen(
         item {
             Card(
                 modifier = Modifier.fillMaxWidth().clickable(onClick = onEditProfile),
-                colors = CardDefaults.cardColors(containerColor = Color.White.copy(alpha = .66f)),
+                colors = CardDefaults.cardColors(containerColor = Panel),
                 shape = RoundedCornerShape(14.dp),
             ) {
                 Row(Modifier.padding(13.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1560,7 +1555,7 @@ private fun MetricsScreen(state: AppUiState, modifier: Modifier, onTestVoices: (
     val healthInk = Color(0xFFF7F5F1)
     val healthMuted = Color(0xFFB8B5B0)
     val healthBackground = Color(0xFF17191C)
-    val healthCard = Color(0xE62A2D31)
+    val healthCard = Color(0xC42A2D31)
     val speechReady = state.asrStatus == AsrStatus.READY
     val coreReadyCount = listOf(true, true, speechReady, state.ttsReady).count { it }
     val overallProgress = coreReadyCount / 4f
@@ -1697,7 +1692,7 @@ private fun MetricsScreen(state: AppUiState, modifier: Modifier, onTestVoices: (
 
 @Composable
 private fun MetricCard(label: String, value: String, caption: String, color: Color, modifier: Modifier) {
-    Card(modifier, colors = CardDefaults.cardColors(containerColor = Color(0xE62A2D31)), elevation = CardDefaults.cardElevation(defaultElevation = 5.dp), shape = RoundedCornerShape(20.dp)) {
+    Card(modifier, colors = CardDefaults.cardColors(containerColor = Color(0xC42A2D31)), elevation = CardDefaults.cardElevation(defaultElevation = 5.dp), shape = RoundedCornerShape(20.dp)) {
         Column(Modifier.padding(15.dp)) {
             Text(label, color = Color(0xFFB8B5B0), fontSize = 8.sp, fontWeight = FontWeight.Bold, letterSpacing = .8.sp)
             Spacer(Modifier.height(4.dp))
@@ -1724,26 +1719,23 @@ private fun ReadinessRow(label: String, progress: Float, color: Color) {
 
 @Composable
 private fun BottomNavigation(selected: AppScreen, onSelected: (AppScreen) -> Unit) {
-    val darkHealthStyle = selected == AppScreen.METRICS
-    Surface(color = if (darkHealthStyle) Color(0xFF17191C) else Color.Transparent, shadowElevation = 14.dp) {
+    Surface(color = Color(0xE617191C), shadowElevation = 14.dp) {
         Row(
-            Modifier.fillMaxWidth().background(if (darkHealthStyle) Color(0xF21D1F22) else Color.White.copy(alpha = .94f)).navigationBarsPadding()
+            Modifier.fillMaxWidth().background(Color(0xE61D1F22)).navigationBarsPadding()
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            NavItem("Chats", selected == AppScreen.CONTACTS, Modifier.weight(1f), darkHealthStyle) { onSelected(AppScreen.CONTACTS) }
-            NavItem("Link", selected == AppScreen.LINK, Modifier.weight(1f), darkHealthStyle) { onSelected(AppScreen.LINK) }
-            NavItem("Health", selected == AppScreen.METRICS, Modifier.weight(1f), darkHealthStyle) { onSelected(AppScreen.METRICS) }
+            NavItem("Chats", selected == AppScreen.CONTACTS, Modifier.weight(1f)) { onSelected(AppScreen.CONTACTS) }
+            NavItem("Link", selected == AppScreen.LINK, Modifier.weight(1f)) { onSelected(AppScreen.LINK) }
+            NavItem("Health", selected == AppScreen.METRICS, Modifier.weight(1f)) { onSelected(AppScreen.METRICS) }
         }
     }
 }
 
 @Composable
-private fun NavItem(label: String, selected: Boolean, modifier: Modifier = Modifier, darkStyle: Boolean = false, onClick: () -> Unit) {
-    val selectedColor = if (darkStyle) Color(0xFFD9B477) else Saffron
-    val idleColor = if (darkStyle) Color(0xFFAAA7A2) else Muted
-    val tint by animateColorAsState(if (selected) selectedColor else idleColor, label = "navTint")
-    val background by animateColorAsState(if (selected) selectedColor.copy(alpha = .12f) else Color.Transparent, label = "navBackground")
+private fun NavItem(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val tint by animateColorAsState(if (selected) Saffron else Muted, label = "navTint")
+    val background by animateColorAsState(if (selected) Saffron.copy(alpha = .13f) else Color.Transparent, label = "navBackground")
     Column(
         modifier.clip(RoundedCornerShape(15.dp)).background(background).clickable(onClick = onClick)
             .semantics { role = Role.Tab; contentDescription = "$label tab" }

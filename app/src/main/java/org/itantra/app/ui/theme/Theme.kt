@@ -1,24 +1,28 @@
 package org.itantra.app.ui.theme
 
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
-val DeepSpace = Color(0xFFF5F7FB)
-val Panel = Color(0xEFFFFFFF)
-val PanelLifted = Color(0xFFE7ECF4)
-val Saffron = Color(0xFF315FDB)
-val Aqua = Color(0xFF078C82)
-val Mist = Color(0xFF152033)
-val Muted = Color(0xFF68768B)
-val Alert = Color(0xFFC63D55)
+val DeepSpace = Color(0xFF111316)
+val Panel = Color(0xB82A2D31)
+val PanelLifted = Color(0xCC45484E)
+val Saffron = Color(0xFFD9B477)
+val Aqua = Color(0xFF82B8A9)
+val Mist = Color(0xFFF7F5F1)
+val Muted = Color(0xFFB8B5B0)
+val Alert = Color(0xFFD7475F)
 
-private val ITantraColors = lightColorScheme(
+private val ITantraColors = darkColorScheme(
     primary = Saffron,
-    onPrimary = Color.White,
+    onPrimary = Color(0xFF18191C),
+    primaryContainer = Color(0xFF4A4032),
+    onPrimaryContainer = Mist,
     secondary = Aqua,
-    onSecondary = Color.White,
+    onSecondary = Color(0xFF111316),
+    secondaryContainer = Color(0xFF3C453F),
+    onSecondaryContainer = Mist,
     background = DeepSpace,
     onBackground = Mist,
     surface = Panel,
@@ -26,6 +30,11 @@ private val ITantraColors = lightColorScheme(
     surfaceVariant = PanelLifted,
     onSurfaceVariant = Muted,
     error = Alert,
+    onError = Color.White,
+    outline = Color(0xFF777A80),
+    inverseSurface = Color(0xF22A2D31),
+    inverseOnSurface = Mist,
+    inversePrimary = Saffron,
 )
 
 @Composable

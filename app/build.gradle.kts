@@ -12,8 +12,8 @@ android {
         applicationId = "org.itantra.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 53
-        versionName = "0.24.12"
+        versionCode = 54
+        versionName = "0.24.13"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
