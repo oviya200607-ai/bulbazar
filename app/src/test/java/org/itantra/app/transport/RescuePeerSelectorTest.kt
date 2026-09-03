@@ -33,4 +33,19 @@ class RescuePeerSelectorTest {
 
         assertEquals("relay", selected.address)
     }
+
+    @Test
+    fun `verified rescue service outranks an unrelated group owner`() {
+        val unrelatedOwner = DirectPeer("Nearby TV", "tv", DirectPeerState.AVAILABLE, isGroupOwner = true)
+        val verifiedStation = DirectPeer("Narzo 70x", "narzo", DirectPeerState.AVAILABLE)
+
+        val selected = RescuePeerSelector.rank(
+            listOf(unrelatedOwner, verifiedStation),
+            trustedName = null,
+            trustFresh = false,
+            serviceVerifiedAddresses = setOf("narzo"),
+        ).first()
+
+        assertEquals("narzo", selected.address)
+    }
 }

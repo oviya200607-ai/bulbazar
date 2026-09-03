@@ -15,6 +15,14 @@ class DomainTest {
     }
 
     @Test
+    fun baseApkExposesOnlyTheSixBundledVoiceLanguages() {
+        assertEquals(
+            listOf("en", "hi", "ta", "te", "kn", "ml"),
+            OfflineVoiceLanguages.map { it.code },
+        )
+    }
+
+    @Test
     fun emergencyPresetUsesLocalTemplateWhenPresent() {
         val medical = EmergencyPresets.first()
         assertTrue(medical.textFor("hi").contains("चिकित्सा"))

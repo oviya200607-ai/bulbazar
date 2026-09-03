@@ -12,19 +12,15 @@ data class SpeechLanguagePack(
     val preferredTtsEngine: String,
 )
 
-/** The competition catalogue is deliberately limited to the ten required languages. */
+/** The voice catalogue is deliberately limited to the six reliable offline languages. */
 object SpeechModelCatalog {
     val languages = listOf(
-        SpeechLanguagePack("en", "English", "Whisper INT8", "Piper/VITS"),
-        SpeechLanguagePack("hi", "Hindi", "Whisper INT8", "Audited VITS"),
-        SpeechLanguagePack("gu", "Gujarati", "Whisper INT8", "VITS Indic"),
-        SpeechLanguagePack("mr", "Marathi", "Whisper INT8", "VITS Indic"),
-        SpeechLanguagePack("kn", "Kannada", "Whisper INT8", "VITS Indic"),
-        SpeechLanguagePack("ml", "Malayalam", "Whisper INT8", "Audited VITS"),
-        SpeechLanguagePack("ta", "Tamil", "Whisper INT8", "VITS Indic"),
-        SpeechLanguagePack("te", "Telugu", "Whisper INT8", "VITS Indic"),
-        SpeechLanguagePack("or", "Odia", "IndicConformer compact", "VITS Indic"),
-        SpeechLanguagePack("bn", "Bengali", "Whisper INT8", "VITS Indic"),
+        SpeechLanguagePack("en", "English", "Whisper INT8", "Piper Lessac"),
+        SpeechLanguagePack("hi", "Hindi", "Whisper INT8", "Piper Priyamvada"),
+        SpeechLanguagePack("kn", "Kannada", "Whisper INT8", "AI4Bharat Rasa VITS"),
+        SpeechLanguagePack("ml", "Malayalam", "Whisper INT8", "AI4Bharat Rasa VITS"),
+        SpeechLanguagePack("ta", "Tamil", "Whisper INT8", "AI4Bharat Rasa VITS"),
+        SpeechLanguagePack("te", "Telugu", "Whisper INT8", "AI4Bharat Rasa VITS"),
     )
 
     private val byCode = languages.associateBy { it.languageCode }
@@ -37,7 +33,10 @@ object SpeechModelCatalog {
  * the number of installed languages.
  */
 class SpeechModelPackStore(context: Context) {
-    private val root = File(context.noBackupFilesDir, "speech-model-packs").apply { mkdirs() }
+    private val root = File(
+        context.getExternalFilesDir(null) ?: context.noBackupFilesDir,
+        "speech-model-packs",
+    ).apply { mkdirs() }
     private val active = mutableMapOf<SpeechPackKind, String>()
 
     @Synchronized
@@ -65,6 +64,9 @@ class SpeechModelPackStore(context: Context) {
 
     fun isInstalled(languageCode: String, kind: SpeechPackKind): Boolean =
         File(directory(languageCode, kind), MANIFEST).isFile
+
+    /** Shared models may be referenced by several language manifests, but never outside this root. */
+    internal fun rootDirectory(): File = root.canonicalFile
 
     private companion object { const val MANIFEST = "pack.json" }
 }

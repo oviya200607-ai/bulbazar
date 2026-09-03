@@ -4,6 +4,8 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val appVersionName = "0.24.16"
+
 android {
     namespace = "org.itantra.app"
     compileSdk = 35
@@ -12,8 +14,8 @@ android {
         applicationId = "org.itantra.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 54
-        versionName = "0.24.13"
+        versionCode = 57
+        versionName = appVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
@@ -22,13 +24,32 @@ android {
     }
 
     buildTypes {
+        getByName("debug") {
+            buildConfigField("boolean", "EMBEDDED_OFFLINE_PACKS", "false")
+        }
         release {
             isMinifyEnabled = true
+            buildConfigField("boolean", "EMBEDDED_OFFLINE_PACKS", "false")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
         }
+        create("complete") {
+            initWith(getByName("debug"))
+            isDebuggable = true
+            signingConfig = signingConfigs.getByName("debug")
+            versionNameSuffix = "-complete"
+            matchingFallbacks += listOf("debug")
+            buildConfigField("boolean", "EMBEDDED_OFFLINE_PACKS", "true")
+        }
+    }
+
+    sourceSets.getByName("complete") {
+        // The large, git-ignored caches are included only in the mentor-demo APK.
+        // Their filenames are mapped to their runtime locations by the embedded manifest.
+        assets.srcDir(rootProject.file(".model-packs"))
+        assets.srcDir(rootProject.file(".voice-model-packs"))
     }
 
     compileOptions {
@@ -39,7 +60,7 @@ android {
     buildFeatures.compose = true
     buildFeatures.buildConfig = true
     packaging.resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
-    androidResources.noCompress += listOf("onnx", "txt")
+    androidResources.noCompress += listOf("onnx", "data", "txt")
 }
 
 dependencies {
@@ -76,5 +97,55 @@ tasks.register<Copy>("packageNamedDebug") {
     dependsOn("assembleDebug")
     from(layout.buildDirectory.file("outputs/apk/debug/app-debug.apk"))
     into(rootProject.layout.projectDirectory.dir("artifacts"))
-    rename { "iTantra-v0.24.11-multi-peer-group-owner-debug.apk" }
+    rename { "iTantra-v$appVersionName-six-language-offline-debug.apk" }
+}
+
+val requiredCompleteOfflineAssets = listOf(
+    ".model-packs/indictrans2-en-indic-int8/encoder_model.onnx",
+    ".model-packs/indictrans2-en-indic-int8/encoder_model.onnx.data",
+    ".model-packs/indictrans2-en-indic-int8/decoder_model.onnx",
+    ".model-packs/indictrans2-en-indic-int8/decoder_shared.onnx.data",
+    ".model-packs/indictrans2-en-indic-int8/decoder_with_past_model.onnx",
+    ".model-packs/indictrans2-en-indic-int8/tokenizer_src.json",
+    ".model-packs/indictrans2-en-indic-int8/tokenizer_tgt.json",
+    ".model-packs/indictrans2-indic-en-int8/encoder_model.onnx",
+    ".model-packs/indictrans2-indic-en-int8/encoder_model.onnx.data",
+    ".model-packs/indictrans2-indic-en-int8/decoder_model.onnx",
+    ".model-packs/indictrans2-indic-en-int8/decoder_shared.onnx.data",
+    ".model-packs/indictrans2-indic-en-int8/decoder_with_past_model.onnx",
+    ".model-packs/indictrans2-indic-en-int8/tokenizer_src.json",
+    ".model-packs/indictrans2-indic-en-int8/tokenizer_tgt.json",
+    ".voice-model-packs/en_US-lessac-medium.onnx",
+    ".voice-model-packs/en_tokens.txt",
+    ".voice-model-packs/hi_IN-priyamvada-medium.onnx",
+    ".voice-model-packs/hi_tokens.txt",
+    ".voice-model-packs/vits-rasa-13.onnx",
+    ".voice-model-packs/rasa_tokens.txt",
+    ".voice-model-packs/manifests/en-pack.json",
+    ".voice-model-packs/manifests/hi-pack.json",
+    ".voice-model-packs/manifests/kn-pack.json",
+    ".voice-model-packs/manifests/ml-pack.json",
+    ".voice-model-packs/manifests/ta-pack.json",
+    ".voice-model-packs/manifests/te-pack.json",
+).map(rootProject::file)
+
+val verifyCompleteOfflineAssets by tasks.registering {
+    inputs.files(requiredCompleteOfflineAssets)
+    doLast {
+        val missing = requiredCompleteOfflineAssets.filterNot { it.isFile }
+        check(missing.isEmpty()) {
+            "Complete demo build is missing offline assets:\n${missing.joinToString("\n") { it.absolutePath }}"
+        }
+    }
+}
+
+tasks.matching { it.name == "mergeCompleteAssets" }.configureEach {
+    dependsOn(verifyCompleteOfflineAssets)
+}
+
+tasks.register<Copy>("packageNamedComplete") {
+    dependsOn("assembleComplete")
+    from(layout.buildDirectory.file("outputs/apk/complete/app-complete.apk"))
+    into(rootProject.layout.projectDirectory.dir("artifacts"))
+    rename { "iTantra-v$appVersionName-complete-offline-demo.apk" }
 }

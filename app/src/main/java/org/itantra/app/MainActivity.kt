@@ -9,17 +9,29 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.itantra.app.offline.EmbeddedOfflinePackInstaller
+import org.itantra.app.offline.OfflinePackProgress
 import org.itantra.app.speech.OfflineSpeechPlayer
 import org.itantra.app.ui.ITantraApp
 import org.itantra.app.ui.ITantraViewModel
+import org.itantra.app.ui.OfflinePackPreparationScreen
 import org.itantra.app.ui.theme.ITantraTheme
 
 class MainActivity : ComponentActivity() {
     private val viewModel: ITantraViewModel by viewModels()
     private lateinit var speechPlayer: OfflineSpeechPlayer
+    private var runtimeStarted = false
+    private var packInstallJob: Job? = null
+    private val offlinePacksReady = mutableStateOf(!BuildConfig.EMBEDDED_OFFLINE_PACKS)
+    private val offlinePackProgress = mutableStateOf<OfflinePackProgress?>(null)
+    private val offlinePackError = mutableStateOf<String?>(null)
 
     private val permissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -33,37 +45,74 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // Force DJL (the translation AI) into strict offline mode so it never pings for tokenizer updates
         System.setProperty("ai.djl.offline", "true")
-        speechPlayer = OfflineSpeechPlayer(this, viewModel::updateTtsState)
-        refreshPermissionState(showResult = false)
-
-        lifecycleScope.launch {
-            viewModel.speechRequests.collect { request ->
-                speechPlayer.speak(request.text, request.languageCode, request.emergency)
-            }
-        }
+        if (!BuildConfig.EMBEDDED_OFFLINE_PACKS) prepareRuntime()
         setContent {
             ITantraTheme {
-                ITantraApp(
-                    viewModel = viewModel,
-                    requestPermissions = { permissionsLauncher.launch(requiredPermissions()) },
-                    requestBluetoothHost = {
-                        bluetoothDiscoverableLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
-                            putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300)
-                        })
-                    },
-                )
+                if (offlinePacksReady.value) {
+                    ITantraApp(
+                        viewModel = viewModel,
+                        requestPermissions = { permissionsLauncher.launch(requiredPermissions()) },
+                        requestBluetoothHost = {
+                            bluetoothDiscoverableLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE).apply {
+                                putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300)
+                            })
+                        },
+                    )
+                } else {
+                    OfflinePackPreparationScreen(
+                        progress = offlinePackProgress.value,
+                        error = offlinePackError.value,
+                        retry = ::startEmbeddedPackInstall,
+                    )
+                }
             }
         }
+        if (BuildConfig.EMBEDDED_OFFLINE_PACKS) startEmbeddedPackInstall()
     }
 
     override fun onDestroy() {
-        speechPlayer.shutdown()
+        if (::speechPlayer.isInitialized) speechPlayer.shutdown()
         super.onDestroy()
     }
 
     override fun onResume() {
         super.onResume()
+        if (runtimeStarted) refreshPermissionState(showResult = false)
+    }
+
+    private fun startEmbeddedPackInstall() {
+        if (packInstallJob?.isActive == true) return
+        offlinePackError.value = null
+        packInstallJob = lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    EmbeddedOfflinePackInstaller(applicationContext).install { progress ->
+                        runOnUiThread { offlinePackProgress.value = progress }
+                    }
+                }
+            }
+            result.fold(
+                onSuccess = {
+                    prepareRuntime()
+                    offlinePacksReady.value = true
+                },
+                onFailure = { failure ->
+                    offlinePackError.value = "Offline preparation stopped: ${failure.message ?: "unknown error"}"
+                },
+            )
+        }
+    }
+
+    private fun prepareRuntime() {
+        if (runtimeStarted) return
+        runtimeStarted = true
+        speechPlayer = OfflineSpeechPlayer(this, viewModel::updateTtsState)
         refreshPermissionState(showResult = false)
+        lifecycleScope.launch {
+            viewModel.speechRequests.collect { request ->
+                speechPlayer.speak(request.text, request.languageCode, request.emergency)
+            }
+        }
     }
 
     private fun refreshPermissionState(showResult: Boolean) {

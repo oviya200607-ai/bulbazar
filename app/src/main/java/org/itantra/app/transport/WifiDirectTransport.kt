@@ -13,6 +13,8 @@ import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
+import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceInfo
+import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceRequest
 import android.net.wifi.WpsInfo
 import android.os.Build
 import android.util.Log
@@ -109,6 +111,12 @@ class WifiDirectTransport(private val context: Context) {
         private const val FAST_REUSE_HANDSHAKE_MS = 10_000L
         private const val HEARTBEAT_INTERVAL_MS = 3_000L
         private const val EMERGENCY_RECONNECT_DELAY_MS = 1_200L
+        private const val DISCOVERY_STOPPED_RESTART_MS = 900L
+        private const val SERVICE_DISCOVERY_FALLBACK_MS = 15_000L
+        private const val RESCUE_SERVICE_INSTANCE_PREFIX = "iTantraRescue"
+        private const val RESCUE_SERVICE_TYPE = "_itantra._tcp"
+        private const val RESCUE_SERVICE_ROLE = "rescue-station"
+        private const val RESCUE_PROTOCOL = "itantra-v1"
     }
 
     private val manager = context.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
@@ -135,6 +143,7 @@ class WifiDirectTransport(private val context: Context) {
     private val sessionSequence = AtomicLong()
     private val connections = ConcurrentHashMap<String, PeerConnection>()
     private val peerSessions = PeerSessionIndex<PeerConnection>()
+    private val serviceVerifiedRescueAddresses = ConcurrentHashMap.newKeySet<String>()
 
     private val _state = MutableStateFlow(
         if (manager == null || channel == null) unsupportedState() else DirectLinkState()
@@ -164,12 +173,15 @@ class WifiDirectTransport(private val context: Context) {
     private var pairingTimeoutJob: Job? = null
     private var autoConnectJob: Job? = null
     private var discoveryWatchdogJob: Job? = null
+    private var discoveryRestartJob: Job? = null
+    private var serviceFallbackJob: Job? = null
     private var emergencyAutoConnect = false
     private var rescueStationMode = false
     private var emergencyRecoveryJob: Job? = null
     private var fastReuseJob: Job? = null
     private var negotiationGeneration = 0L
     private var discoveryStartedAt = 0L
+    @Volatile private var discoveryCommandInFlight = false
 
     private data class OutboundFrame(
         val raw: String,
@@ -258,6 +270,19 @@ class WifiDirectTransport(private val context: Context) {
                 }
                 WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> requestPeerList()
                 WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> requestConnectionInfo()
+                WifiP2pManager.WIFI_P2P_DISCOVERY_CHANGED_ACTION -> {
+                    val discoveryState = intent.getIntExtra(WifiP2pManager.EXTRA_DISCOVERY_STATE, -1)
+                    when (discoveryState) {
+                        WifiP2pManager.WIFI_P2P_DISCOVERY_STARTED -> {
+                            discoveryRestartJob?.cancel()
+                            discoveryRestartJob = null
+                        }
+                        WifiP2pManager.WIFI_P2P_DISCOVERY_STOPPED -> restartUnexpectedlyStoppedDiscovery()
+                    }
+                }
+                WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION -> {
+                    Log.d(TAG, "Local Wi-Fi Direct identity changed")
+                }
             }
         }
     }
@@ -273,6 +298,8 @@ class WifiDirectTransport(private val context: Context) {
             addAction(WifiP2pManager.WIFI_P2P_STATE_CHANGED_ACTION)
             addAction(WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION)
             addAction(WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_DISCOVERY_CHANGED_ACTION)
+            addAction(WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION)
         }
         // Wi-Fi P2P broadcasts originate from a privileged system component. Some OEM
         // Android builds do not deliver them to a NOT_EXPORTED dynamic receiver.
@@ -348,6 +375,10 @@ class WifiDirectTransport(private val context: Context) {
         autoConnectJob = null
         discoveryWatchdogJob?.cancel()
         discoveryWatchdogJob = null
+        discoveryRestartJob?.cancel()
+        discoveryRestartJob = null
+        serviceFallbackJob?.cancel()
+        serviceFallbackJob = null
         val manager = manager
         val channel = channel
         if (manager == null || channel == null) {
@@ -363,6 +394,9 @@ class WifiDirectTransport(private val context: Context) {
             return
         }
         start()
+        runCatching { advertiseRescueService(manager, channel) }.onFailure {
+            Log.w(TAG, "Could not initialize rescue-service advertisement", it)
+        }
         _state.value = DirectLinkState(
             DirectLinkStatus.CONNECTING,
             "Rescue station",
@@ -399,10 +433,183 @@ class WifiDirectTransport(private val context: Context) {
     @SuppressLint("MissingPermission")
     private fun beginFreshDiscovery(manager: WifiP2pManager, channel: WifiP2pManager.Channel) {
         resetConnection("Searching for the nearest relay", DirectLinkStatus.DISCOVERING)
+        serviceVerifiedRescueAddresses.clear()
         manager.cancelConnect(channel, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() = discoverPeersNow(manager, channel, 0)
-            override fun onFailure(reason: Int) = discoverPeersNow(manager, channel, 0)
+            override fun onSuccess() = startAppropriateDiscovery(manager, channel, 0)
+            override fun onFailure(reason: Int) = startAppropriateDiscovery(manager, channel, 0)
         })
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startAppropriateDiscovery(
+        manager: WifiP2pManager,
+        channel: WifiP2pManager.Channel,
+        attempt: Int = 0,
+    ) {
+        if (emergencyAutoConnect && !rescueStationMode) {
+            runCatching { discoverRescueServices(manager, channel, attempt) }.onFailure {
+                discoveryCommandInFlight = false
+                Log.w(TAG, "P2P rescue-service discovery could not initialize; using peer discovery", it)
+                discoverPeersNow(manager, channel, attempt)
+            }
+        } else {
+            discoverPeersNow(manager, channel, attempt)
+        }
+    }
+
+    /**
+     * Advertised P2P DNS-SD is available before association, unlike ordinary LAN
+     * NSD. It lets a seeker identify an iTantra rescue station without depending
+     * on an OEM device name or opening the vendor Wi-Fi Direct settings screen.
+     */
+    @SuppressLint("MissingPermission")
+    private fun discoverRescueServices(
+        manager: WifiP2pManager,
+        channel: WifiP2pManager.Channel,
+        attempt: Int = 0,
+    ) {
+        if (_state.value.status != DirectLinkStatus.DISCOVERING) return
+        discoveryCommandInFlight = true
+        manager.setDnsSdResponseListeners(
+            channel,
+            { instanceName, registrationType, device ->
+                if (RescueServiceIdentity.matchesService(instanceName, registrationType)) {
+                    recordVerifiedRescuePeer(device)
+                }
+            },
+            { fullDomainName, record, device ->
+                if (RescueServiceIdentity.matchesTxtRecord(fullDomainName, record)) {
+                    recordVerifiedRescuePeer(device)
+                }
+            },
+        )
+        val request = WifiP2pDnsSdServiceRequest.newInstance(RESCUE_SERVICE_TYPE)
+        val startRequest: () -> Unit = startRequest@{
+            if (_state.value.status != DirectLinkStatus.DISCOVERING) {
+                discoveryCommandInFlight = false
+                return@startRequest
+            }
+            runCatching {
+                manager.addServiceRequest(channel, request, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        runCatching {
+                            manager.discoverServices(channel, object : WifiP2pManager.ActionListener {
+                                override fun onSuccess() {
+                                    discoveryCommandInFlight = false
+                                    _state.value = _state.value.copy(
+                                        detail = "SOS search active · identifying iTantra rescue stations",
+                                    )
+                                    startDiscoveryWatchdog(manager, channel)
+                                    val generation = negotiationGeneration
+                                    serviceFallbackJob?.cancel()
+                                    serviceFallbackJob = scope.launch {
+                                        delay(SERVICE_DISCOVERY_FALLBACK_MS)
+                                        if (
+                                            generation == negotiationGeneration &&
+                                            _state.value.status == DirectLinkStatus.DISCOVERING &&
+                                            serviceVerifiedRescueAddresses.isEmpty()
+                                        ) {
+                                            Log.i(TAG, "No DNS-SD answer yet; starting raw OEM-compatible peer discovery")
+                                            discoverPeersNow(manager, channel)
+                                        }
+                                    }
+                                }
+
+                                override fun onFailure(reason: Int) {
+                                    discoveryCommandInFlight = false
+                                    Log.w(TAG, "P2P rescue-service discovery failed: ${reasonLabel(reason)}")
+                                    discoverPeersNow(manager, channel, attempt)
+                                }
+                            })
+                        }.onFailure {
+                            discoveryCommandInFlight = false
+                            Log.w(TAG, "P2P service scan was rejected; using peer discovery", it)
+                            discoverPeersNow(manager, channel, attempt)
+                        }
+                    }
+
+                    override fun onFailure(reason: Int) {
+                        discoveryCommandInFlight = false
+                        Log.w(TAG, "P2P rescue-service request failed: ${reasonLabel(reason)}")
+                        discoverPeersNow(manager, channel, attempt)
+                    }
+                })
+            }.onFailure {
+                discoveryCommandInFlight = false
+                Log.w(TAG, "P2P service request was rejected; using peer discovery", it)
+                discoverPeersNow(manager, channel, attempt)
+            }
+        }
+        runCatching {
+            manager.clearServiceRequests(channel, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() = startRequest()
+                override fun onFailure(reason: Int) = startRequest()
+            })
+        }.onFailure { startRequest() }
+    }
+
+    private fun recordVerifiedRescuePeer(device: WifiP2pDevice) {
+        val peer = device.toDirectPeer()
+        serviceVerifiedRescueAddresses += peer.address
+        serviceFallbackJob?.cancel()
+        serviceFallbackJob = null
+        _peers.value = (_peers.value.filterNot { it.address == peer.address } + peer)
+        Log.i(TAG, "Verified iTantra rescue service from ${peer.name} (${peer.address})")
+        if (_state.value.status == DirectLinkStatus.DISCOVERING) scheduleAutomaticConnection()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun advertiseRescueService(manager: WifiP2pManager, channel: WifiP2pManager.Channel) {
+        val serviceInfo = WifiP2pDnsSdServiceInfo.newInstance(
+            "$RESCUE_SERVICE_INSTANCE_PREFIX-$nodeId",
+            RESCUE_SERVICE_TYPE,
+            mapOf(
+                "role" to RESCUE_SERVICE_ROLE,
+                "protocol" to RESCUE_PROTOCOL,
+                "node" to nodeId,
+                "port" to PORT.toString(),
+            ),
+        )
+        val addService: () -> Unit = {
+            runCatching {
+                manager.addLocalService(channel, serviceInfo, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        Log.i(TAG, "Pre-association iTantra rescue service is advertised")
+                    }
+
+                    override fun onFailure(reason: Int) {
+                        // Group hosting remains useful to old app versions even when an
+                        // OEM temporarily refuses DNS-SD registration.
+                        Log.w(TAG, "Rescue-service advertisement failed: ${reasonLabel(reason)}")
+                    }
+                })
+            }.onFailure { Log.w(TAG, "Rescue-service advertisement was rejected", it) }
+        }
+        runCatching {
+            manager.clearLocalServices(channel, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() = addService()
+                override fun onFailure(reason: Int) = addService()
+            })
+        }.onFailure { addService() }
+    }
+
+    private fun restartUnexpectedlyStoppedDiscovery() {
+        if (discoveryCommandInFlight || _state.value.status != DirectLinkStatus.DISCOVERING) return
+        val manager = manager ?: return
+        val channel = channel ?: return
+        val generation = negotiationGeneration
+        discoveryRestartJob?.cancel()
+        discoveryRestartJob = scope.launch {
+            delay(DISCOVERY_STOPPED_RESTART_MS)
+            if (
+                generation == negotiationGeneration &&
+                _state.value.status == DirectLinkStatus.DISCOVERING &&
+                !_state.value.wifiGroupFormed
+            ) {
+                Log.i(TAG, "OEM stopped P2P discovery; restarting it programmatically")
+                startAppropriateDiscovery(manager, channel)
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -436,29 +643,37 @@ class WifiDirectTransport(private val context: Context) {
     @SuppressLint("MissingPermission")
     private fun discoverPeersNow(manager: WifiP2pManager, channel: WifiP2pManager.Channel, attempt: Int = 0) {
         _peers.value = emptyList()
-        manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() {
-                _state.value = DirectLinkState(
-                    DirectLinkStatus.DISCOVERING,
-                    detail = "Fast Mesh · scanning for an automatic relay path",
-                )
-                startDiscoveryWatchdog(manager, channel)
-            }
-
-            override fun onFailure(reason: Int) {
-                if (isRecoverable(reason) && attempt < MAX_SYSTEM_RECOVERY_ATTEMPTS) {
-                    val next = attempt + 1
+        discoveryCommandInFlight = true
+        runCatching {
+            manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    discoveryCommandInFlight = false
                     _state.value = DirectLinkState(
                         DirectLinkStatus.DISCOVERING,
-                        detail = "Android Wi‑Fi service was busy · recovery $next/$MAX_SYSTEM_RECOVERY_ATTEMPTS",
+                        detail = "Fast Mesh · scanning for an automatic relay path",
                     )
-                    scope.launch {
-                        delay(RECOVERY_BASE_DELAY_MS * next)
-                        clearOldGroupThenDiscover(manager, channel, next)
-                    }
-                } else fail(finalFailureText("Discovery", reason))
-            }
-        })
+                    startDiscoveryWatchdog(manager, channel)
+                }
+
+                override fun onFailure(reason: Int) {
+                    discoveryCommandInFlight = false
+                    if (isRecoverable(reason) && attempt < MAX_SYSTEM_RECOVERY_ATTEMPTS) {
+                        val next = attempt + 1
+                        _state.value = DirectLinkState(
+                            DirectLinkStatus.DISCOVERING,
+                            detail = "Android Wi‑Fi service was busy · recovery $next/$MAX_SYSTEM_RECOVERY_ATTEMPTS",
+                        )
+                        scope.launch {
+                            delay(RECOVERY_BASE_DELAY_MS * next)
+                            clearOldGroupThenDiscover(manager, channel, next)
+                        }
+                    } else fail(finalFailureText("Discovery", reason))
+                }
+            })
+        }.onFailure {
+            discoveryCommandInFlight = false
+            fail("Discovery could not start: ${it.message ?: it.javaClass.simpleName}")
+        }
     }
 
     /**
@@ -481,21 +696,10 @@ class WifiDirectTransport(private val context: Context) {
                 requestPeerList()
                 if (System.currentTimeMillis() - passStartedAt >= DISCOVERY_FULL_PASS_MS) {
                     passStartedAt = System.currentTimeMillis()
-                    restartPeerDiscovery(manager, channel)
+                    startAppropriateDiscovery(manager, channel)
                 }
             }
         }
-    }
-
-    @SuppressLint("MissingPermission")
-    private fun restartPeerDiscovery(manager: WifiP2pManager, channel: WifiP2pManager.Channel) {
-        if (_state.value.status != DirectLinkStatus.DISCOVERING || _state.value.wifiGroupFormed) return
-        manager.discoverPeers(channel, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() = requestPeerList()
-            override fun onFailure(reason: Int) {
-                Log.w(TAG, "Background P2P discovery restart failed: ${reasonLabel(reason)}")
-            }
-        })
     }
 
     @SuppressLint("MissingPermission")
@@ -516,6 +720,11 @@ class WifiDirectTransport(private val context: Context) {
         fastReuseJob = null
         discoveryWatchdogJob?.cancel()
         discoveryWatchdogJob = null
+        discoveryRestartJob?.cancel()
+        discoveryRestartJob = null
+        serviceFallbackJob?.cancel()
+        serviceFallbackJob = null
+        discoveryCommandInFlight = false
         val generation = ++negotiationGeneration
         _state.value = DirectLinkState(
             DirectLinkStatus.CONNECTING,
@@ -608,7 +817,7 @@ class WifiDirectTransport(private val context: Context) {
                             delay(CONNECTION_POLL_MS)
                         }
                         if (!_state.value.wifiGroupFormed) {
-                            fail("Pairing timed out · open Request not appearing? and make the newer phone host")
+                            fail("Pairing timed out · restart Rescue Station on the receiving phone and try once more")
                         }
                     }
                 }
@@ -737,10 +946,19 @@ class WifiDirectTransport(private val context: Context) {
             return
         }
         start()
+        if (!rescueStationMode) {
+            runCatching { advertiseRescueService(manager, channel) }.onFailure {
+                Log.w(TAG, "Could not initialize relay-service advertisement", it)
+            }
+        }
         fastReuseJob?.cancel()
         fastReuseJob = null
         discoveryWatchdogJob?.cancel()
         discoveryWatchdogJob = null
+        discoveryRestartJob?.cancel()
+        discoveryRestartJob = null
+        serviceFallbackJob?.cancel()
+        serviceFallbackJob = null
         val generation = ++negotiationGeneration
         _state.value = DirectLinkState(
             DirectLinkStatus.CONNECTING,
@@ -892,6 +1110,8 @@ class WifiDirectTransport(private val context: Context) {
                 override fun onSuccess() = Unit
                 override fun onFailure(reason: Int) = Unit
             })
+            manager.clearServiceRequests(channel, silentActionListener())
+            manager.clearLocalServices(channel, silentActionListener())
         }
     }
 
@@ -911,23 +1131,9 @@ class WifiDirectTransport(private val context: Context) {
         if (!hasNearbyPermission()) return
         runCatching {
             manager.requestPeers(channel) { list ->
-                _peers.value = list.deviceList.map {
-                    DirectPeer(
-                        it.deviceName.ifBlank { "Android device" },
-                        it.deviceAddress,
-                        when (it.status) {
-                            WifiP2pDevice.CONNECTED -> DirectPeerState.CONNECTED
-                            WifiP2pDevice.INVITED -> DirectPeerState.CONNECTING
-                            WifiP2pDevice.AVAILABLE -> DirectPeerState.AVAILABLE
-                            WifiP2pDevice.UNAVAILABLE -> DirectPeerState.UNAVAILABLE
-                            WifiP2pDevice.FAILED -> DirectPeerState.FAILED
-                            else -> DirectPeerState.UNKNOWN
-                        },
-                        isGroupOwner = it.isGroupOwner,
-                    )
-                }
+                _peers.value = list.deviceList.map { it.toDirectPeer() }
                 if (_peers.value.isEmpty() && _state.value.status == DirectLinkStatus.DISCOVERING) {
-                    _state.value = _state.value.copy(detail = "No peers yet — tap Discover on every relay phone")
+                    _state.value = _state.value.copy(detail = "Active P2P scan running · keep iTantra open on both phones")
                 } else if (_peers.value.isNotEmpty() && _state.value.status == DirectLinkStatus.DISCOVERING) {
                     scheduleAutomaticConnection()
                 }
@@ -942,12 +1148,17 @@ class WifiDirectTransport(private val context: Context) {
         val trustedName = trustedPeerStore.getString("name", null)
         val trustedAt = trustedPeerStore.getLong("seenAt", 0L)
         val trustFresh = System.currentTimeMillis() - trustedAt in 0..TRUST_TTL_MS
-        val ranked = RescuePeerSelector.rank(candidates, trustedName, trustFresh)
+        val ranked = RescuePeerSelector.rank(
+            candidates,
+            trustedName,
+            trustFresh,
+            serviceVerifiedRescueAddresses,
+        )
         val best = ranked.first()
         ranked.forEachIndexed { index, peer ->
             Log.d(TAG, "scheduleAutomaticConnection: Peer ${peer.name} rank=$index groupOwner=${peer.isGroupOwner}")
         }
-        val unambiguous = emergencyAutoConnect || candidates.size == 1 ||
+        val unambiguous = best.address in serviceVerifiedRescueAddresses || candidates.size == 1 ||
             candidates.count { it.isGroupOwner } == 1 || (trustFresh && best.name == trustedName)
         if (!unambiguous) {
             _state.value = _state.value.copy(detail = "${candidates.size} phones found · select the intended relay")
@@ -992,6 +1203,11 @@ class WifiDirectTransport(private val context: Context) {
         emergencyRecoveryJob = null
         discoveryWatchdogJob?.cancel()
         discoveryWatchdogJob = null
+        discoveryRestartJob?.cancel()
+        discoveryRestartJob = null
+        serviceFallbackJob?.cancel()
+        serviceFallbackJob = null
+        discoveryCommandInFlight = false
         groupOwner = info.isGroupOwner
         pairingTimeoutJob?.cancel()
         pairingTimeoutJob = null
@@ -1301,6 +1517,11 @@ class WifiDirectTransport(private val context: Context) {
         autoConnectJob = null
         discoveryWatchdogJob?.cancel()
         discoveryWatchdogJob = null
+        discoveryRestartJob?.cancel()
+        discoveryRestartJob = null
+        serviceFallbackJob?.cancel()
+        serviceFallbackJob = null
+        discoveryCommandInFlight = false
         connectionJob?.cancel()
         connectionJob = null
         pairingTimeoutJob?.cancel()
@@ -1315,6 +1536,7 @@ class WifiDirectTransport(private val context: Context) {
         selectedPeerAddress = null
         selectedPeerName = null
         _contacts.value = emptyList()
+        serviceVerifiedRescueAddresses.clear()
         groupOwner = false
         _state.value = DirectLinkState(status, detail = detail)
     }
@@ -1324,6 +1546,20 @@ class WifiDirectTransport(private val context: Context) {
         val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return false
         return LocationManagerCompat.isLocationEnabled(locationManager)
     }
+
+    private fun WifiP2pDevice.toDirectPeer() = DirectPeer(
+        name = deviceName.ifBlank { "Android device" },
+        address = deviceAddress,
+        state = when (status) {
+            WifiP2pDevice.CONNECTED -> DirectPeerState.CONNECTED
+            WifiP2pDevice.INVITED -> DirectPeerState.CONNECTING
+            WifiP2pDevice.AVAILABLE -> DirectPeerState.AVAILABLE
+            WifiP2pDevice.UNAVAILABLE -> DirectPeerState.UNAVAILABLE
+            WifiP2pDevice.FAILED -> DirectPeerState.FAILED
+            else -> DirectPeerState.UNKNOWN
+        },
+        isGroupOwner = isGroupOwner,
+    )
 
     private fun hasNearbyPermission(): Boolean {
         val permission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES else Manifest.permission.ACCESS_FINE_LOCATION

@@ -22,7 +22,12 @@ data class OfflineTtsState(
     val realTimeFactor: Float = 0f,
 )
 
-/** Self-contained ten-language TTS using bundled eSpeak NG code and voice data. */
+internal const val ESPEAK_DATA_VERSION = "1.52.0"
+
+internal fun bundledEspeakDataDirectory(context: Context): File =
+    File(context.noBackupFilesDir, "itantra-espeak/$ESPEAK_DATA_VERSION/espeak-ng-data")
+
+/** Six-language, fully offline TTS with neural voice packs and a bundled eSpeak NG fallback. */
 class OfflineSpeechPlayer(
     context: Context,
     private val onState: (OfflineTtsState) -> Unit,
@@ -53,7 +58,7 @@ class OfflineSpeechPlayer(
                 val missing = REQUIRED_LANGUAGES.filterNot { requested -> available.any { it == requested || it.startsWith("$requested-") } }
                 if (missing.isNotEmpty()) error("Voice data missing: ${missing.joinToString()}")
                 engine = loaded
-                onState(OfflineTtsState(true, "eSpeak NG ${SpeechSynthesis.getVersion()} · 10 offline languages ready"))
+                onState(OfflineTtsState(true, "Six offline voices ready · neural packs preferred"))
             } catch (error: Throwable) {
                 onState(OfflineTtsState(false, "Offline TTS failed: ${error.message ?: error.javaClass.simpleName}"))
             }
@@ -247,7 +252,7 @@ class OfflineSpeechPlayer(
     }
 
     private fun installVoiceData(): File {
-        val target = File(appContext.noBackupFilesDir, "itantra-espeak/$DATA_VERSION")
+        val target = File(appContext.noBackupFilesDir, "itantra-espeak/$ESPEAK_DATA_VERSION")
         val marker = File(target, ".complete")
         if (marker.isFile && File(target, "espeak-ng-data/phondata").isFile) return target
         target.deleteRecursively()
@@ -267,7 +272,7 @@ class OfflineSpeechPlayer(
             }
         }
         require(File(target, "espeak-ng-data/phondata").isFile) { "Incomplete eSpeak voice data" }
-        marker.writeText(DATA_VERSION)
+        marker.writeText(ESPEAK_DATA_VERSION)
         return target
     }
 
@@ -283,12 +288,10 @@ class OfflineSpeechPlayer(
     private fun languageName(code: String) = LANGUAGE_NAMES[code] ?: code.uppercase()
 
     private companion object {
-        const val DATA_VERSION = "1.52.0"
-        val REQUIRED_LANGUAGES = setOf("en", "hi", "gu", "mr", "kn", "ml", "ta", "te", "or", "bn")
+        val REQUIRED_LANGUAGES = setOf("en", "hi", "kn", "ml", "ta", "te")
         val LANGUAGE_NAMES = mapOf(
-            "en" to "English", "hi" to "Hindi", "gu" to "Gujarati", "mr" to "Marathi",
-            "kn" to "Kannada", "ml" to "Malayalam", "ta" to "Tamil", "te" to "Telugu",
-            "or" to "Odia", "bn" to "Bengali",
+            "en" to "English", "hi" to "Hindi", "kn" to "Kannada",
+            "ml" to "Malayalam", "ta" to "Tamil", "te" to "Telugu",
         )
     }
 }

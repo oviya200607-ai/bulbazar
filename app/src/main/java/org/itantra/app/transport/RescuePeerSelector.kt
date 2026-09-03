@@ -6,6 +6,7 @@ internal object RescuePeerSelector {
         candidates: Collection<DirectPeer>,
         trustedName: String?,
         trustFresh: Boolean,
+        serviceVerifiedAddresses: Set<String> = emptySet(),
     ): List<DirectPeer> = candidates.sortedByDescending { peer ->
         var score = when (peer.state) {
             DirectPeerState.CONNECTED -> 1_000
@@ -15,6 +16,9 @@ internal object RescuePeerSelector {
         // A client must join the existing Group Owner, never another survivor
         // already attached to that group.
         if (peer.isGroupOwner) score += 4_000
+        // A pre-association iTantra DNS-SD response proves that this device is
+        // actually running Rescue Station, independent of its OEM device name.
+        if (peer.address in serviceVerifiedAddresses) score += 8_000
         if (trustFresh && peer.name == trustedName) score += 800
         if (peer.name.contains("relay", ignoreCase = true)) score += 300
         score

@@ -22,6 +22,11 @@ val SupportedLanguages = listOf(
     LanguageOption("bn", "Bengali", "বাংলা"),
 )
 
+/** Languages with speech recognition and speech playback bundled in the base APK. */
+val OfflineVoiceLanguages = listOf("en", "hi", "ta", "te", "kn", "ml").map { code ->
+    requireNotNull(SupportedLanguages.firstOrNull { it.code == code })
+}
+
 enum class MessagePriority { NORMAL, EMERGENCY }
 enum class MessageDirection { SENT, RECEIVED, SYSTEM }
 enum class DeliveryState { QUEUED, EXTERNAL_HANDOFF, SENT, ACKNOWLEDGED, READ, SPOKEN }

@@ -15,6 +15,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -25,6 +26,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -65,6 +67,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
@@ -72,9 +76,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -95,6 +99,7 @@ import org.itantra.app.model.LanguageOption
 import org.itantra.app.model.LinkKind
 import org.itantra.app.model.MessageDirection
 import org.itantra.app.model.MessagePriority
+import org.itantra.app.model.OfflineVoiceLanguages
 import org.itantra.app.model.RadioMessage
 import org.itantra.app.model.SemanticIntent
 import org.itantra.app.model.SupportedLanguages
@@ -161,7 +166,14 @@ fun ITantraApp(
         }
         Scaffold(
             containerColor = Color.Transparent,
-            snackbarHost = { SnackbarHost(snackbar) },
+            snackbarHost = {
+                SnackbarHost(
+                    hostState = snackbar,
+                    modifier = Modifier.padding(
+                        bottom = if (state.screen == AppScreen.RADIO || state.screen == AppScreen.CONVERSATION) 136.dp else 0.dp,
+                    ),
+                )
+            },
             topBar = { AppHeader(state) },
             bottomBar = {
                 if (state.screen != AppScreen.CONVERSATION) {
@@ -267,10 +279,12 @@ private fun ConversationScreen(
     onEmergency: () -> Unit,
 ) {
     BackHandler(onBack = onBack)
+    val screenFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { screenFocus.requestFocus() }
     val contactId = state.selectedContactId
     val contactOnline = contactId != null && contactId in state.onlineContactIds
     val messages = state.messages.conversationWith(contactId)
-    Column(modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+    Column(modifier.fillMaxSize().imePadding().focusRequester(screenFocus).focusable().padding(horizontal = 16.dp)) {
         Row(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(16.dp)).background(Panel)
                 .border(1.dp, PanelLifted, RoundedCornerShape(16.dp)).padding(12.dp),
@@ -375,41 +389,62 @@ private fun RadioScreen(
     onOpenContacts: () -> Unit,
 ) {
     val compact = LocalConfiguration.current.screenHeightDp < 700
-    val initialFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { initialFocus.requestFocus() }
-    Column(modifier.fillMaxSize().padding(horizontal = 16.dp)) {
-        ConnectionBanner(state, onOpenLink, compact, Modifier.focusRequester(initialFocus))
-        Spacer(Modifier.height(7.dp))
-        RecipientBanner(state, onOpenContacts)
-        Spacer(Modifier.height(9.dp))
-        LanguageRoute(state.sourceLanguage, state.targetLanguage, onSourcePicker, onTargetPicker)
-        if (state.sourceLanguage.code != state.targetLanguage.code) {
-            Text(
-                "Receiver translates locally. Safety meaning uses verified templates; ordinary speech uses a labelled offline phrase engine.",
-                color = Muted,
-                fontSize = 9.sp,
-                modifier = Modifier.padding(top = 6.dp, start = 4.dp),
-            )
+    val screenFocus = remember { FocusRequester() }
+    val listState = rememberLazyListState()
+    val groupMessages = state.messages.conversationWith(null)
+    val leadingItems = 4 + if (state.semanticPreview != null) 1 else 0
+    LaunchedEffect(Unit) { screenFocus.requestFocus() }
+    LaunchedEffect(groupMessages.size, leadingItems) {
+        if (groupMessages.isNotEmpty()) {
+            listState.animateScrollToItem(leadingItems + groupMessages.lastIndex)
         }
-        Spacer(Modifier.height(8.dp))
-        ModeSelector(state.mode, enabled = !state.isHoldingToTalk, onMode = onMode)
-        AnimatedVisibility(state.semanticPreview != null) {
-            state.semanticPreview?.let { semantic ->
-                SemanticInsightCard(
-                    intent = semantic.intent,
-                    confidence = semantic.confidence,
-                    compactBytes = semantic.compactBytes,
-                    preview = SemanticEngine.reconstruct(semantic, state.targetLanguage.code, state.draft),
-                    safetyFlags = semantic.safetyFlags,
-                )
+    }
+    Column(modifier.fillMaxSize().imePadding().focusRequester(screenFocus).focusable().padding(horizontal = 16.dp)) {
+        LazyColumn(
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            state = listState,
+            contentPadding = PaddingValues(bottom = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            item(key = "connection") {
+                ConnectionBanner(state, onOpenLink, compact)
             }
-        }
-        Spacer(Modifier.height(6.dp))
-        val groupMessages = state.messages.conversationWith(null)
-        if (groupMessages.isEmpty()) {
-            if (compact) Spacer(Modifier.weight(1f)) else RadioEmptyState(state, Modifier.weight(1f))
-        } else {
-            MessageTimeline(groupMessages, Modifier.weight(1f))
+            item(key = "recipient") { RecipientBanner(state, onOpenContacts) }
+            item(key = "language") {
+                Column {
+                    LanguageRoute(state.sourceLanguage, state.targetLanguage, onSourcePicker, onTargetPicker)
+                    if (state.sourceLanguage.code != state.targetLanguage.code) {
+                        Text(
+                            "Receiver translates locally. Safety meaning uses verified templates; ordinary speech uses the offline translation pack when installed.",
+                            color = Muted,
+                            fontSize = 9.sp,
+                            lineHeight = 13.sp,
+                            modifier = Modifier.padding(top = 6.dp, start = 4.dp, end = 4.dp),
+                        )
+                    }
+                }
+            }
+            item(key = "mode") {
+                ModeSelector(state.mode, enabled = !state.isHoldingToTalk, onMode = onMode)
+            }
+            state.semanticPreview?.let { semantic ->
+                item(key = "semantic") {
+                    SemanticInsightCard(
+                        intent = semantic.intent,
+                        confidence = semantic.confidence,
+                        compactBytes = semantic.compactBytes,
+                        preview = SemanticEngine.reconstruct(semantic, state.targetLanguage.code, state.draft),
+                        safetyFlags = semantic.safetyFlags,
+                    )
+                }
+            }
+            if (groupMessages.isEmpty()) {
+                item(key = "empty") {
+                    RadioEmptyState(state, Modifier.height(if (compact) 56.dp else 132.dp))
+                }
+            } else {
+                items(groupMessages, key = { it.id }) { message -> MessageBubble(message) }
+            }
         }
         AnimatedVisibility(state.isHoldingToTalk) { ListeningStrip(state.partialTranscript) }
         Composer(state, onDraft, onSend, onTalkStart, onTalkStop, onEmergency)
@@ -826,6 +861,15 @@ private fun ContactsScreen(
     onSearch: (String) -> Unit,
     onEditProfile: () -> Unit,
 ) {
+    val screenFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { screenFocus.requestFocus() }
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val selectContact: (DirectContact?) -> Unit = { contact ->
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+        onSelect(contact)
+    }
     val query = state.chatSearch.trim()
     val recentContacts = state.contacts.map { contact ->
         val conversation = state.messages.conversationWith(contact.id)
@@ -837,7 +881,10 @@ private fun ContactsScreen(
             state.messages.conversationWith(contact.id).any { it.text.contains(query, ignoreCase = true) }
     }.sortedWith(compareByDescending<Triple<DirectContact, RadioMessage?, Int>> { it.second?.sentAtMs ?: 0L }
         .thenByDescending { it.first.connected })
-    LazyColumn(modifier.fillMaxSize().padding(horizontal = 18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    LazyColumn(
+        modifier.fillMaxSize().focusRequester(screenFocus).focusable().padding(horizontal = 18.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
@@ -884,7 +931,7 @@ private fun ContactsScreen(
                 selected = state.selectedContactId == null,
                 accent = Saffron,
                 connected = state.appHandshakeComplete,
-                onClick = { onSelect(null) },
+                onClick = { selectContact(null) },
             )
         }
         if (recentContacts.isEmpty()) {
@@ -912,7 +959,7 @@ private fun ContactsScreen(
                     timestamp = last?.sentAtMs,
                     unread = unread,
                     delivery = last?.takeIf { it.direction == MessageDirection.SENT }?.state,
-                    onClick = { onSelect(contact) },
+                    onClick = { selectContact(contact) },
                 )
             }
         }
@@ -1810,7 +1857,7 @@ private fun ProfileDialog(
                 Spacer(Modifier.height(12.dp))
                 Text("I want to hear messages in", color = Mist, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 LazyColumn(Modifier.fillMaxWidth().height(190.dp)) {
-                    items(SupportedLanguages) { language ->
+                    items(OfflineVoiceLanguages) { language ->
                         Row(
                             Modifier.fillMaxWidth().clip(RoundedCornerShape(9.dp))
                                 .clickable { listeningLanguage = language }
@@ -1832,33 +1879,42 @@ private fun ProfileDialog(
 
 @Composable
 private fun LanguageDialog(title: String, selected: LanguageOption, onDismiss: () -> Unit, onSelect: (LanguageOption) -> Unit) {
+    val compact = LocalConfiguration.current.screenHeightDp < 700
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title) },
         text = {
-            LazyColumn(Modifier.height(420.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                items(SupportedLanguages) { language ->
-                    Row(
-                        Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                            .background(if (language == selected) Saffron.copy(alpha = .16f) else Color.Transparent)
-                            .clickable { onSelect(language) }.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(language.nativeName, color = Mist, fontWeight = FontWeight.SemiBold)
-                            if (language.nativeName != language.englishName) Text(language.englishName, color = Muted, fontSize = 10.sp)
+            Column {
+                Text(
+                    "Six offline voice languages are installed. No internet is needed for speech input or playback.",
+                    color = Muted,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp,
+                )
+                Spacer(Modifier.height(8.dp))
+                LazyColumn(Modifier.height(if (compact) 330.dp else 420.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    items(OfflineVoiceLanguages) { language ->
+                        Row(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                                .background(if (language == selected) Saffron.copy(alpha = .16f) else Color.Transparent)
+                                .clickable { onSelect(language) }.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(language.nativeName, color = Mist, fontWeight = FontWeight.SemiBold)
+                                if (language.nativeName != language.englishName) Text(language.englishName, color = Muted, fontSize = 10.sp)
+                            }
+                            Text(
+                                if (language.code in setOf("en", "hi")) "FAST OFFLINE" else "OFFLINE AI",
+                                color = Aqua,
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = .6.sp,
+                                modifier = Modifier.clip(CircleShape)
+                                    .background(Aqua.copy(alpha = .10f))
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                            )
                         }
-                        val bundled = language.code in setOf("en", "hi", "ta", "te", "kn", "ml")
-                        Text(
-                            if (bundled) "INSTALLED" else "UNAVAILABLE",
-                            color = if (bundled) Aqua else Muted,
-                            fontSize = 8.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = .6.sp,
-                            modifier = Modifier.clip(CircleShape)
-                                .background(if (bundled) Aqua.copy(alpha = .10f) else PanelLifted)
-                                .padding(horizontal = 8.dp, vertical = 5.dp),
-                        )
                     }
                 }
             }

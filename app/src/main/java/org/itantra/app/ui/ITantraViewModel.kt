@@ -445,7 +445,7 @@ class ITantraViewModel(application: Application) : AndroidViewModel(application)
             return
         }
         viewModelScope.launch {
-            _uiState.update { it.copy(notice = "Playing the bundled 10-language offline voice check") }
+            _uiState.update { it.copy(notice = "Playing the six-language offline neural voice check") }
             TTS_DEMO_SAMPLES.forEach { (language, text) ->
                 _speechRequests.emit(SpeechRequest(text, language, false))
             }
@@ -829,10 +829,12 @@ class ITantraViewModel(application: Application) : AndroidViewModel(application)
     private companion object {
         const val MAX_MESSAGES_IN_MEMORY = 1000
         val TTS_DEMO_SAMPLES = linkedMapOf(
-            "en" to "Help is coming.", "hi" to "मदद आ रही है।", "gu" to "મદદ આવી રહી છે.",
-            "mr" to "मदत येत आहे.", "kn" to "ಸಹಾಯ ಬರುತ್ತಿದೆ.", "ml" to "സഹായം വരുന്നു.",
-            "ta" to "உதவி வருகிறது.", "te" to "సహాయం వస్తోంది.", "or" to "ସାହାଯ୍ୟ ଆସୁଛି।",
-            "bn" to "সাহায্য আসছে।",
+            "en" to "Help is coming.",
+            "hi" to "मदद आ रही है।",
+            "kn" to "ಸಹಾಯ ಬರುತ್ತಿದೆ.",
+            "ml" to "സഹായം വരുന്നു.",
+            "ta" to "உதவி வருகிறது.",
+            "te" to "సహాయం వస్తోంది.",
         )
     }
 }

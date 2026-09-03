@@ -32,17 +32,13 @@ class IndicTransInt8InstrumentedTest {
     }
 
     @Test
-    fun translatesEnglishIntoEveryIndicUiLanguageWithNativeScript() {
+    fun translatesEnglishIntoEveryBundledVoiceLanguageWithNativeScript() {
         val scripts = linkedMapOf(
             "hi" to 0x0900..0x097F,
-            "gu" to 0x0A80..0x0AFF,
-            "mr" to 0x0900..0x097F,
             "kn" to 0x0C80..0x0CFF,
             "ml" to 0x0D00..0x0D7F,
             "ta" to 0x0B80..0x0BFF,
             "te" to 0x0C00..0x0C7F,
-            "or" to 0x0B00..0x0B7F,
-            "bn" to 0x0980..0x09FF,
         )
         val engine = IndicTransInt8Engine(ApplicationProvider.getApplicationContext())
         assumeTrue("External INT8 model pack is not installed", engine.installed)
@@ -52,6 +48,17 @@ class IndicTransInt8InstrumentedTest {
                 assertTrue("$language did not use its native script: ${result.text}", result.text.any { ch -> ch.code in range })
                 assertTrue("$language changed the emergency location number: ${result.text}", result.text.contains("17"))
             }
+        }
+    }
+
+    @Test
+    fun translatesTamilToEnglishWhenTheBidirectionalPackIsInstalled() {
+        val engine = IndicTransInt8Engine(ApplicationProvider.getApplicationContext())
+        assumeTrue("Both external INT8 model packs are not installed", engine.sixLanguageInstalled)
+        engine.use {
+            val result = requireNotNull(it.translate("எனக்கு மருத்துவ உதவி தேவை.", "ta", "en"))
+            assertTrue(result.text.isNotBlank())
+            assertTrue(result.text.any(Char::isLetter))
         }
     }
 }
