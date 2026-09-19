@@ -1,0 +1,17 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Kotlin / Gradle / Build files
+.gradle/
+build/
+*.class
+*.dex
+*.apk
+
+# IDE & OS
+.idea/
+*.iml
+.DS_Store
+Thumbs.db
