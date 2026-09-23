@@ -1,5 +1,5 @@
 {
-  "version": "2026-09-01-indictrans2-200m-int8-neural-voices-v1",
+  "version": "2026-09-08-indictrans2-ai4bharat-indicconformer-v2",
   "files": [
     {
       "asset": "indictrans2-en-indic-int8/decoder_model.onnx",
@@ -156,6 +156,42 @@
       "destination": "speech-model-packs/te/tts/pack.json",
       "size": 700,
       "sha256": "b585f0d568c548fc3200f9f5d38552910779aca96b3c34372593781e1645d265"
+    },
+    {
+      "asset": "indicconformer-600m-int8/nemo128.onnx",
+      "destination": "speech-model-packs/shared/indicconformer-600m-int8/nemo128.onnx",
+      "size": 1151666,
+      "sha256": "8cce9f018b2594d3c8073156f819257415c843880cce1b4242eb7b06f7d947bf"
+    },
+    {
+      "asset": "indicconformer-600m-int8/encoder.android.onnx",
+      "destination": "speech-model-packs/shared/indicconformer-600m-int8/encoder.android.onnx",
+      "size": 652629376,
+      "sha256": "048997874bbad466336f622eeff7822ba7e1d110c3d32536a967a2f81e46e71b"
+    },
+    {
+      "asset": "indicconformer-600m-int8/Constant_1970_attr__value",
+      "destination": "speech-model-packs/shared/indicconformer-600m-int8/Constant_1970_attr__value",
+      "size": 36503552,
+      "sha256": "b4c3ea59eaadb8952605be45b1b92a7f547c423640ff7ab5a9682bc03c1d1d46"
+    },
+    {
+      "asset": "indicconformer-600m-int8/ctc_decoder.onnx",
+      "destination": "speech-model-packs/shared/indicconformer-600m-int8/ctc_decoder.onnx",
+      "size": 23095918,
+      "sha256": "9b79abea81daf271e77fcc0e24c9fb76f79e50323d771e1bb6049c972c18f6ea"
+    },
+    {
+      "asset": "indicconformer-600m-int8/vocab.json",
+      "destination": "speech-model-packs/shared/indicconformer-600m-int8/vocab.json",
+      "size": 96743,
+      "sha256": "eda380b3ba4507cb0850b6d0666298babe07eaf3f299b2d08f91db4b491a59bf"
+    },
+    {
+      "asset": "indicconformer-600m-int8/language_masks.json",
+      "destination": "speech-model-packs/shared/indicconformer-600m-int8/language_masks.json",
+      "size": 862011,
+      "sha256": "de02a9384ef897b7f97cd416d7f27238e0cb9bf252c56e4a34db562eccf75a63"
     }
   ]
 }

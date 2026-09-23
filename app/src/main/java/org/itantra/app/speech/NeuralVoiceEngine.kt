@@ -25,6 +25,13 @@ class NeuralVoiceEngine(context: Context) : Closeable {
     fun isInstalled(languageCode: String): Boolean = packStore.isInstalled(languageCode, SpeechPackKind.TTS)
 
     @Synchronized
+    fun prewarm(languageCode: String) {
+        val directory = packStore.activate(languageCode, SpeechPackKind.TTS) ?: return
+        val pack = readPack(languageCode, directory)
+        if (loadedEngineKey != pack.engineKey) load(pack)
+    }
+
+    @Synchronized
     fun generate(text: String, languageCode: String, speed: Float): NeuralVoiceAudio? {
         val directory = packStore.activate(languageCode, SpeechPackKind.TTS) ?: return null
         val pack = readPack(languageCode, directory)

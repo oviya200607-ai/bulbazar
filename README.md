@@ -8,8 +8,9 @@ The same encrypted message protocol now runs over either Wi-Fi Direct or Bluetoo
 
 - Native Android UI in Kotlin and Jetpack Compose
 - All 10 requested languages exposed in the route selector
-- Fully offline speech recognition for six languages: streaming Vosk for Hindi/Indian English and quantized multilingual Whisper for Tamil, Telugu, Kannada and Malayalam
-- Live partial transcripts plus Vosk pause/endpoint detection; PTT sends the final utterance on release
+- Phone-optimized Whisper Small INT8 for interactive English speech recognition, plus AI4Bharat IndicConformer 600M INT8 for Hindi, Tamil, Telugu, Kannada and Malayalam
+- The external Whisper Large-v3-Turbo Q5 pack is preserved for workstation/benchmark use but is not auto-loaded on mid-range phones
+- Unified 20 ms capture, adaptive room-noise detection, quiet-voice normalization and natural-pause endpointing
 - Conversation mode streams completed speech segments without sending voice audio
 - Premium light glass UI with morphing push-to-talk, live waveform feedback and compact-phone layout
 - Tap-to-start automatic conversation mode that transmits pause-delimited segments when linked
@@ -29,6 +30,8 @@ The same encrypted message protocol now runs over either Wi-Fi Direct or Bluetoo
 - Bounded message history and an internal reconnecting outbox; transient link loss never launches another app
 - Compatibility host mode for older-to-newer Android Wi-Fi Direct pairing
 - One-button guided connection UX, with compatibility hosting hidden under contextual troubleshooting
+- Opt-in “Hey iTantra” on-device wake phrase with spoken rescue/navigation commands and no cloud listener
+- Optional, explicitly enabled accessibility helper that opens an OEM Wi-Fi Direct peer screen when normal Android discovery is suppressed
 - Group-owner relay, destination acknowledgements, hop limits, duplicate suppression and emergency-first queues
 - Separate lightweight blind-relay APK with no inbox, speech model, composer, or message renderer
 - Protocol v4 private-message sealing with ECDH key agreement and AES-256-GCM authenticated encryption
@@ -43,11 +46,11 @@ The same encrypted message protocol now runs over either Wi-Fi Direct or Bluetoo
 
 ## Honest prototype boundary
 
-Six STT languages are real and fully local: Hindi and Indian English use the Apache-2.0 Vosk runtime and bundled small models; Tamil, Telugu, Kannada and Malayalam share an int8 Whisper Tiny multilingual model through sherpa-onnx. Whisper decoding begins after the user releases push-to-talk, so these four languages do not show streaming partial words. Gujarati, Marathi, Odia and Bengali deliberately request typed input rather than fabricating a transcript. Recognition accuracy varies by language and device and must be benchmarked before claiming competition metrics. Recognized emergency/safety intents are reconstructed in all ten languages. Ordinary English speech uses a compact offline phrase/dictionary fallback, currently strongest for English-to-Hindi; it abstains and shows the original when coverage is low and is not presented as a general neural translator. Speech playback is generated inside iTantra by bundled eSpeak NG 1.52.0 code and data for English, Hindi, Gujarati, Marathi, Kannada, Malayalam, Tamil, Telugu, Odia and Bengali. It is compact and intelligible but formant-based rather than neural-natural; MOS and pronunciation testing remain required.
+Six STT languages are real and fully local. English runs the bundled Whisper Small INT8 model through sherpa-onnx because physical-device testing showed Large-v3-Turbo exceeded the Narzo's practical RAM and latency limits. Hindi, Tamil, Telugu, Kannada and Malayalam run one shared AI4Bharat IndicConformer 600M INT8 CTC model through ONNX Runtime. All six use the same 16 kHz microphone path with fixed 20 ms frames, conservative hardware noise suppression, adaptive voice detection, peak-safe quiet-speech normalization and protected natural-pause endpointing. Known profile and contact names receive a conservative local phonetic correction after decoding. Decoding begins after the user releases push-to-talk or an automatic endpoint is confirmed. Gujarati, Marathi, Odia and Bengali deliberately request typed input rather than fabricating a transcript. Accuracy still varies by language, accent, noise and phone; neither model should be described as equal to Google Assistant until a representative physical-device WER benchmark proves it. Recognized emergency/safety intents are reconstructed in all ten languages. Ordinary translation abstains and shows the original when neural or verified phrase coverage is unavailable. Speech playback is generated locally using the installed neural voice packs, with bundled eSpeak NG as the compact fallback.
 
-The debug APK includes two Vosk packs plus one shared quantized multilingual model. Only the selected engine is loaded at a time to bound runtime memory on lower-end phones. The v0.20.9 model-pack store defines exactly the ten SIH languages and keeps STT, translation and neural-TTS packs in separate per-language directories; activating a language replaces the active engine rather than retaining multiple models in RAM.
+The debug APK contains one shared quantized Whisper Small multilingual model. External ASR files are copied once into Android's app-specific model directory by `tools/install-premium-offline-asr.ps1`; the phone does not download anything. The installer also performs and hash-verifies the required Android compatibility rewrite for the published IndicConformer INT8 encoder. Only the selected ASR engine is loaded, and it is released before another engine is activated. The model-pack store also keeps translation and neural TTS separate so a 1.3 GB installation does not become a 1.3 GB RAM process.
 
-Microphone capture now enables Android acoustic echo cancellation, noise suppression and automatic gain where the handset exposes them. A 90 Hz high-pass filter removes handling rumble, adaptive voice detection tracks the ambient floor, and automatic-conversation mode closes a sentence after 700 ms of post-speech silence. Push-to-talk remains controlled by the user's press/release gesture.
+Microphone capture uses conservative Android noise suppression where available. A 90 Hz high-pass filter removes handling rumble, adaptive voice detection tracks the ambient floor, and automatic-conversation mode closes a sentence after 700 ms of post-speech silence. Push-to-talk remains controlled by the user's press/release gesture. The opt-in foreground “Hey iTantra” service keeps only a tiny sherpa-onnx keyword spotter active; the full selected recognizer is invoked after the phrase is detected. Spoken commands are deliberately allow-listed, including “I need rescue”, “start rescue station”, “open chats”, “open health”, and “recover Wi-Fi Direct”.
 
 ## Internal-round demo
 
@@ -85,7 +88,7 @@ This is a multi-client blind relay within one Wi‑Fi Direct group, not a simult
 ## Architecture
 
 ```text
-Microphone -> Vosk / Whisper ASR -> Message protocol
+Microphone -> mobile Whisper English / AI4Bharat Indic ASR -> known-name correction -> Message protocol
                                                     |
                                          +----------+----------+
                                          |                     |
@@ -100,7 +103,13 @@ Microphone -> Vosk / Whisper ASR -> Message protocol
 
 ## Build
 
-Open the repository in Android Studio with JDK 17, install Android SDK 35, and run the `app` configuration. Command-line builds use:
+Open the repository in Android Studio with JDK 17, install Android SDK 35, NDK 29.0.14206865 and CMake 3.22.1, then run the `app` configuration. Clone with submodules, or initialize whisper.cpp once:
+
+```powershell
+git submodule update --init --recursive
+```
+
+Command-line builds use:
 
 ```powershell
 ./gradlew.bat assembleDebug

@@ -20,10 +20,11 @@ val SupportedLanguages = listOf(
     LanguageOption("te", "Telugu", "తెలుగు"),
     LanguageOption("or", "Odia", "ଓଡ଼ିଆ"),
     LanguageOption("bn", "Bengali", "বাংলা"),
+    LanguageOption("pa", "Punjabi", "ਪੰਜਾਬੀ"),
 )
 
-/** Languages with speech recognition and speech playback bundled in the base APK. */
-val OfflineVoiceLanguages = listOf("en", "hi", "ta", "te", "kn", "ml").map { code ->
+/** Languages with speech recognition and speech playback bundled in the base APK (11 offline languages). */
+val OfflineVoiceLanguages = listOf("en", "hi", "ta", "te", "kn", "ml", "bn", "mr", "gu", "pa", "or").map { code ->
     requireNotNull(SupportedLanguages.firstOrNull { it.code == code })
 }
 
@@ -79,15 +80,28 @@ data class RadioMessage(
     val originalText: String? = null,
     val translationMethod: TranslationMethod = TranslationMethod.NONE,
     val translationConfidence: Float = 1f,
+    /** Current-process socket writes only; never inferred from serialized message size. */
+    val measuredWifiTxBytes: Long? = null,
+    val recordedDurationMs: Int = 0,
 )
 
-fun List<RadioMessage>.conversationWith(contactId: String?): List<RadioMessage> = filter { message ->
+fun List<RadioMessage>.conversationWith(contactId: String?, contactName: String? = null): List<RadioMessage> = filter { message ->
     when (message.direction) {
-        MessageDirection.SENT -> message.recipientId == contactId
-        MessageDirection.RECEIVED -> if (contactId == null) {
-            message.recipientId == null
-        } else {
-            message.senderId == contactId && message.recipientId != null
+        MessageDirection.SENT -> {
+            if (contactId == null || contactId == "*") {
+                message.recipientId == null || message.recipientId == "*"
+            } else {
+                message.recipientId == contactId ||
+                    (contactName != null && message.recipientName.isNotBlank() && message.recipientName.equals(contactName, ignoreCase = true))
+            }
+        }
+        MessageDirection.RECEIVED -> {
+            if (contactId == null || contactId == "*") {
+                message.recipientId == null || message.recipientId == "*"
+            } else {
+                (message.senderId == contactId || (contactName != null && message.senderName.isNotBlank() && message.senderName.equals(contactName, ignoreCase = true))) &&
+                    message.recipientId != null && message.recipientId != "*"
+            }
         }
         MessageDirection.SYSTEM -> false
     }
@@ -103,16 +117,114 @@ data class EmergencyPreset(
 fun EmergencyPreset.textFor(languageCode: String): String = localized[languageCode] ?: text
 
 val EmergencyPresets = listOf(
-    EmergencyPreset("Medical", "Urgent medical assistance required at my location.", 1, mapOf(
+    EmergencyPreset("Medical Emergency", "Urgent medical assistance required at my location.", 1, mapOf(
         "hi" to "मेरे स्थान पर तत्काल चिकित्सा सहायता की आवश्यकता है।",
+        "ta" to "எனது இருப்பிடத்தில் அவசர மருத்துவ உதவி தேவைப்படுகிறது.",
+        "te" to "నా ప్రదేశంలో అత్యవసర వైద్య సహాయం అవసరం.",
+        "kn" to "ನನ್ನ ಸ್ಥಳದಲ್ಲಿ ತುರ್ತು ವೈದ್ಯಕೀಯ ನೆರವು ಬೇಕಾಗಿದೆ.",
+        "ml" to "എന്റെ സ്ഥലത്ത് അടിയന്തര വൈദ്യസഹായം ആവശ്യമാണ്.",
+        "bn" to "আমার অবস্থানে জরুরি চিকিৎসা সহায়তা প্রয়োজন।",
+        "mr" to "माझ्या ठिकाणी तातडीने वैद्यकीय मदतीची गरज आहे.",
+        "gu" to "મારા સ્થાન પર તાત્કાલિક તબીબી સહાયની જરૂર છે.",
     )),
-    EmergencyPreset("Fire", "Fire emergency. Evacuate the area and send assistance.", 2, mapOf(
-        "hi" to "आग लगी है। क्षेत्र खाली करें और सहायता भेजें।",
+    EmergencyPreset("Fire / Smoke Hazard", "Active fire emergency. Evacuate area and send fire rescue.", 2, mapOf(
+        "hi" to "आग लगी है। क्षेत्र खाली करें और अग्निशमन सहायता भेजें।",
+        "ta" to "தீ விபத்து ஏற்பட்டுள்ளது. பகுதியை காலி செய்து தீயணைப்பு படையை அனுப்பவும்.",
+        "te" to "అగ్ని ప్రమాదం సంభవించింది. ప్రాంతాన్ని ఖాళీ చేసి సహాయం పంపండి.",
+        "kn" to "ಬೆಂಕಿ ಅವಘಡ ಸಂಭವಿಸಿದೆ. ಜಾಗವನ್ನು ತೆರವುಗೊಳಿಸಿ ಮತ್ತು ಅಗ್ನಿಶಾಮಕ ದಳವನ್ನು ಕಳುಹಿಸಿ.",
+        "ml" to "തീപിടുത്തം ഉണ്ടായിട്ടുണ്ട്. പ്രദേശം ഒഴിപ്പിച്ച് സഹായം അയക്കുക.",
+        "bn" to "আগুন লেগেছে। এলাকা খালি করুন এবং দমকল পাঠান।",
+        "mr" to "आग लागली आहे. परिसर रिकामा करा आणि मदत पाठवा.",
+        "gu" to "આગ લાગી છે. વિસ્તાર ખાલી કરો અને ફાયર રેસ્ક્યુ મોકલો.",
     )),
-    EmergencyPreset("Trapped", "People are trapped. Rescue support is required.", 3, mapOf(
-        "hi" to "लोग फँसे हुए हैं। बचाव सहायता की आवश्यकता है।",
+    EmergencyPreset("People Trapped", "People are trapped under debris. Immediate rescue equipment needed.", 3, mapOf(
+        "hi" to "मलबे के नीचे लोग फँसे हुए हैं। तत्काल बचाव उपकरण की आवश्यकता है।",
+        "ta" to "இடிபாடுகளில் மக்கள் சிக்கியுள்ளனர். உடனடியாக மீட்புக் குழு தேவை.",
+        "te" to "శిథిలాల క్రింద ప్రజలు చిక్కుకున్నారు. తక్షణ రక్షణ పరికరాలు అవసరం.",
+        "kn" to "ಅವಶೇಷಗಳ ಅಡಿಯಲ್ಲಿ ಜನರು ಸಿಲುಕಿಕೊಂಡಿದ್ದಾರೆ. ತಕ್ಷಣದ ಪಾರುಗಾಣಿಕಾ ಸಲಕರಣೆಗಳು ಬೇಕಾಗಿವೆ.",
+        "ml" to "അവശിഷ്ടങ്ങൾക്കിടയിൽ ആളുകൾ കുടുങ്ങിക്കിടക്കുന്നു. അടിയന്തര രക്ഷാപ്രവർത്തനം ആവശ്യമാണ്.",
+        "bn" to "ধ্বংসস্তূপের নিচে মানুষ আটকে আছে। অবিলম্বে উদ্ধার সরঞ্জাম প্রয়োজন।",
+        "mr" to "ढिगाऱ्याखाली लोक अडकले आहेत. तातडीने बचाव साधनांची गरज आहे.",
+        "gu" to "કાટમાળ નીચે લોકો ફસાયા છે. તાત્કાલિક બચાવ સાધનોની જરૂર છે.",
     )),
-    EmergencyPreset("Water", "Safe drinking water is urgently required.", 4, mapOf(
+    EmergencyPreset("Clean Drinking Water", "Safe drinking water is urgently required for survival.", 4, mapOf(
         "hi" to "स्वच्छ पेयजल की तत्काल आवश्यकता है।",
+        "ta" to "குடிநீர் அவசரமாக தேவைப்படுகிறது.",
+        "te" to "త్రాగునీరు అత్యవసరంగా అవసరం.",
+        "kn" to "ಕುಡಿಯುವ ನೀರಿನ ತುರ್ತು ಅಗತ್ಯವಿದೆ.",
+        "ml" to "ശുദ്ധജലം അടിയന്തരമായി ആവശ്യമാണ്.",
+        "bn" to "বিশুদ্ধ পানীয় জল জরুরিভাবে প্রয়োজন।",
+        "mr" to "पिण्याच्या पाण्याची तातडीची गरज आहे.",
+        "gu" to "પીવાના શુદ્ધ પાણીની તાકીદે જરૂર છે.",
+    )),
+    EmergencyPreset("Flood / Rising Waters", "Severe flooding. Rapid water rise. Immediate boat evacuation needed.", 5, mapOf(
+        "hi" to "गंभीर बाढ़ आई है। जलस्तर तेजी से बढ़ रहा है। नाव द्वारा तुरंत निकासी की आवश्यकता है।",
+        "ta" to "கடுமையான வெள்ளப்பெருக்கு. நீர்மட்டம் உயர்கிறது. படகு மூலம் வெளியேற்றப்பட வேண்டும்.",
+        "te" to "తీవ్రమైన వరదలు. నీటి మట్టం పెరుగుతోంది. బోట్ల ద్వారా తక్షణ తరలింపు అవసరం.",
+        "kn" to "ತೀವ್ರ ಪ್ರವಾಹ. ನೀರಿನ ಮಟ್ಟ ಏರುತ್ತಿದೆ. ದೋಣಿಯ ಮೂಲಕ ತಕ್ಷಣ ಸ್ಥಳಾಂತರಿಸಿ.",
+        "ml" to "ഗുരുതരമായ വെള്ളപ്പൊക്കം. ജലനിരപ്പ് ഉയരുന്നു. ബോട്ട് രക്ഷാപ്രവർത്തനം ആവശ്യമാണ്.",
+        "bn" to "ভয়াবহ বন্যা। জল বাড়ছে। নৌকায় তাৎক্ষণিক উদ্ধার প্রয়োজন।",
+        "mr" to "भीषण पूर आला आहे. पाण्याची पातळी वाढत आहे. बोटीने बाहेर काढण्याची गरज आहे.",
+        "gu" to "ભારે પૂર. પાણીનું સ્તર ઝડપથી વધી રહ્યું છે. બોટ દ્વારા બચાવની જરૂર છે.",
+    )),
+    EmergencyPreset("Food & Infant Supplies", "Emergency food, infant formula, and basic sustenance urgently needed.", 6, mapOf(
+        "hi" to "आपातकालीन भोजन और बच्चों के आहार की तत्काल आवश्यकता है।",
+        "ta" to "அவசர உணவு மற்றும் குழந்தைகள் உணவு அவசரமாக தேவைப்படுகிறது.",
+        "te" to "అత్యవసర ఆహారం మరియు పిల్లల ఆహారం తక్షణమే అవసరం.",
+        "kn" to "ತುರ್ತು ಆಹಾರ ಮತ್ತು ಶಿಶು ಆಹಾರ ತಕ್ಷಣ ಬೇಕಾಗಿದೆ.",
+        "ml" to "അടിയന്തര ഭക്ഷണവും ശിശു ഭക്ഷണവും ആവശ്യമാണ്.",
+        "bn" to "জরুরি খাবার এবং শিশুদের দুধ অবিলম্বে প্রয়োজন।",
+        "mr" to "अन्न आणि लहान मुलांचे दूध तातडीने आवश्यक आहे.",
+        "gu" to "કટોકટી ખોરાક અને બાળકોના દૂધની તાતી જરૂર છે.",
+    )),
+    EmergencyPreset("Hazardous Gas Leak", "Toxic chemical or gas leak detected. Evacuate upwind immediately.", 7, mapOf(
+        "hi" to "जहरीली गैस का रिसाव हुआ है। हवा की विपरीत दिशा में तुरंत निकलें।",
+        "ta" to "விஷவாயுக் கசிவு ஏற்பட்டுள்ளது. உடனடியாக பாதுகாப்பான இடத்திற்கு செல்லவும்.",
+        "te" to "విష వాయువు లీక్ అయింది. వెంటనే గాలికి వ్యతిరేక దిశలో వెళ్ళండి.",
+        "kn" to "ವಿಷಕಾರಿ ಅನಿಲ ಸೋರಿಕೆ ಪತ್ತೆಯಾಗಿದೆ. ತಕ್ಷಣ ಸ್ಥಳಾಂತರಗೊಳ್ಳಿ.",
+        "ml" to "വിഷവാതക ചോർച്ച കണ്ടെത്തി. ഉടനടി സുരക്ഷിത സ്ഥാനത്തേക്ക് മാറുക.",
+        "bn" to "বিষাক্ত গ্যাস লিক হয়েছে। অবিলম্বে নিরাপদ স্থানে যান।",
+        "mr" to "विषारी वायू गळती झाली आहे. लगेच सुरक्षित ठिकाणी जा.",
+        "gu" to "ઝેરી ગેસ લીક થયો છે. તરત જ સુરક્ષિત સ્થળે પહોંચો.",
+    )),
+    EmergencyPreset("Power / Oxygen Failure", "Critical power loss. Patient oxygen or life support backup required immediately.", 8, mapOf(
+        "hi" to "बिजली गुल हो गई है। मरीज के लिए ऑक्सीजन या जीवन रक्षक बैकअप की तुरंत जरूरत है।",
+        "ta" to "மின்சாரம் தடைபட்டுள்ளது. நோயாளிக்கு ஆக்சிஜன் அல்லது உயிர் காக்கும் கருவி தேவை.",
+        "te" to "విద్యుత్ సరఫరా నిలిచిపోయింది. ఆక్సిజన్ లేదా లైఫ్ సపోర్ట్ తక్షణమే అవసరం.",
+        "kn" to "ವಿದ್ಯುತ್ ಸ್ಥಗಿತಗೊಂಡಿದೆ. ಆಮ್ಲಜನಕ ಅಥವಾ ಜೀವ ರಕ್ಷಕ ಬೆಂಬಲ ತಕ್ಷಣ ಬೇಕು.",
+        "ml" to "വൈദ്യുതി നിലച്ചു. രോഗിക്ക് ഓക്സിജൻ അല്ലെങ്കിൽ വെന്റിലേറ്റർ സഹായം ആവശ്യമാണ്.",
+        "bn" to "বিদ্যুৎ সংযোগ বিচ্ছিন্ন। রোগীর জন্য অবিলম্বে অক্সিজেন ব্যাকআপ প্রয়োজন।",
+        "mr" to "वीज गेली आहे. ऑक्सिजन किंवा व्हेंटिलेटरची तातडीने गरज आहे.",
+        "gu" to "વીજળી ગુલ થઈ ગઈ છે. દર્દી માટે ઓક્સિજન સપોર્ટ તાત્કાલિક જરૂરી છે.",
     )),
 )
+
+/**
+ * Detects the language script from Unicode code points for offline translation & TTS routing.
+ */
+fun detectScriptLanguage(text: String): String? {
+    var hasLatin = false
+    for (char in text) {
+        when (char.code) {
+            in 0x0B80..0x0BFF -> return "ta" // Tamil
+            in 0x0C00..0x0C7F -> return "te" // Telugu
+            in 0x0C80..0x0CFF -> return "kn" // Kannada
+            in 0x0D00..0x0D7F -> return "ml" // Malayalam
+            in 0x0980..0x09FF -> return "bn" // Bengali
+            in 0x0A00..0x0A7F -> return "pa" // Punjabi
+            in 0x0A80..0x0AFF -> return "gu" // Gujarati
+            in 0x0B00..0x0B7F -> return "or" // Odia
+            in 0x0900..0x097F -> return "hi" // Devanagari (Hindi/Marathi)
+            in 'a'.code..'z'.code, in 'A'.code..'Z'.code -> hasLatin = true
+        }
+    }
+    return if (hasLatin) "en" else null
+}
+
+fun scriptMatchesLanguage(scriptCode: String?, targetLanguage: String): Boolean {
+    if (scriptCode == null) return false
+    if (scriptCode == targetLanguage) return true
+    if (scriptCode == "hi" && targetLanguage == "mr") return true
+    if (scriptCode == "mr" && targetLanguage == "hi") return true
+    return false
+}

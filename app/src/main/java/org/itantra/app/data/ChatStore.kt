@@ -59,6 +59,11 @@ class ChatStore(private val context: Context) : SQLiteOpenHelper(context, "itant
 
     @Synchronized
     fun upsertContact(contact: DirectContact) {
+        if (contact.name.isNotBlank()) {
+            writableDatabase.execSQL("UPDATE messages SET recipient_id = ? WHERE recipient_name = ?", arrayOf(contact.id, contact.name))
+            writableDatabase.execSQL("UPDATE messages SET sender_id = ? WHERE sender_name = ?", arrayOf(contact.id, contact.name))
+            writableDatabase.delete("contacts", "name = ? AND id != ?", arrayOf(contact.name, contact.id))
+        }
         writableDatabase.insertWithOnConflict("contacts", null, ContentValues().apply {
             put("id", contact.id)
             put("name", contact.name)

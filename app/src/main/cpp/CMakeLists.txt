@@ -1,0 +1,36 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(itantra_whisper LANGUAGES C CXX)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+get_filename_component(ITANTRA_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../../.." ABSOLUTE)
+set(WHISPER_CPP_DIR "${ITANTRA_ROOT}/third_party/whisper.cpp")
+if(NOT EXISTS "${WHISPER_CPP_DIR}/include/whisper.h")
+    message(FATAL_ERROR "whisper.cpp submodule is missing. Run: git submodule update --init --recursive")
+endif()
+
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+set(WHISPER_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+set(WHISPER_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(WHISPER_BUILD_SERVER OFF CACHE BOOL "" FORCE)
+set(WHISPER_CURL OFF CACHE BOOL "" FORCE)
+set(GGML_OPENMP OFF CACHE BOOL "" FORCE)
+set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
+set(GGML_BACKEND_DL OFF CACHE BOOL "" FORCE)
+add_subdirectory("${WHISPER_CPP_DIR}" "${CMAKE_BINARY_DIR}/whispercpp" EXCLUDE_FROM_ALL)
+
+add_library(itantra_whisper SHARED whisper_jni.cpp)
+target_include_directories(itantra_whisper PRIVATE "${WHISPER_CPP_DIR}/include")
+target_compile_options(itantra_whisper PRIVATE -fvisibility=hidden -ffunction-sections -fdata-sections)
+target_link_options(itantra_whisper PRIVATE -Wl,--gc-sections)
+target_link_libraries(itantra_whisper PRIVATE whisper android log)
+
+# STCTS content codec: official MIT-licensed Brotli encoder/decoder, no Python.
+set(BROTLI_DISABLE_TESTS ON CACHE BOOL "" FORCE)
+set(BROTLI_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+add_subdirectory("${ITANTRA_ROOT}/third_party/brotli" "${CMAKE_BINARY_DIR}/brotli" EXCLUDE_FROM_ALL)
+add_library(itantra_stcts SHARED stcts_jni.cpp)
+target_include_directories(itantra_stcts PRIVATE "${ITANTRA_ROOT}/third_party/brotli/c/include")
+target_link_libraries(itantra_stcts PRIVATE brotlienc brotlidec brotlicommon)

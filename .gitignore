@@ -3,6 +3,7 @@
 .idea/
 local.properties
 **/build/
+**/.cxx/
 captures/
 *.iml
 .tools/
@@ -10,9 +11,42 @@ captures/
 tmp/
 downloads/
 artifacts/
+compact-int4-edition/
+complete-release-backup/
+presentation-assets/
+
+# Binaries and build artifacts
 *.apk
 *.aab
 *.log
+*.so
+*.aar
+*.jar
 sony_logcat*.txt
+
+# AI Model packs and weights
 .model-packs/
 .voice-model-packs/
+.asr-model-packs/
+*.onnx
+*.fst
+*.mdl
+*.ie
+*.dubm
+*.mat
+*.bin
+app/src/main/assets/model-*/
+app/src/main/assets/sherpa-onnx-*/
+app/libs/*.aar
+app/src/main/jniLibs/
+app/src/main/res/raw/espeakdata.zip
+
+# Media and large assets
+*.png
+*.jpg
+*.jpeg
+*.mp3
+*.wav
+*.srt
+*.pptx
+

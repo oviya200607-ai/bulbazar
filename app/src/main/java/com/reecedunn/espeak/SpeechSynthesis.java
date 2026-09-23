@@ -37,6 +37,7 @@ public final class SpeechSynthesis {
     public boolean setVolume(int percent) { return nativeSetParameter(2, percent); }
     public boolean setPitch(int percent) { return nativeSetParameter(3, percent); }
     public boolean synthesize(String text) { return nativeSynthesize(text, false); }
+    public boolean synthesizeSsml(String text) { return nativeSynthesize(text, true); }
     public boolean stop() { return nativeStop(); }
 
     @SuppressWarnings("unused")

@@ -7,17 +7,17 @@ import org.junit.Test
 class DomainTest {
     @Test
     fun requiredLanguageSetIsComplete() {
-        assertEquals(10, SupportedLanguages.size)
+        assertEquals(11, SupportedLanguages.size)
         assertEquals(
-            setOf("hi", "gu", "mr", "kn", "ml", "ta", "te", "or", "bn", "en"),
+            setOf("hi", "gu", "mr", "kn", "ml", "ta", "te", "or", "bn", "en", "pa"),
             SupportedLanguages.map { it.code }.toSet(),
         )
     }
 
     @Test
-    fun baseApkExposesOnlyTheSixBundledVoiceLanguages() {
+    fun baseApkExposesElevenBundledVoiceLanguages() {
         assertEquals(
-            listOf("en", "hi", "ta", "te", "kn", "ml"),
+            listOf("en", "hi", "ta", "te", "kn", "ml", "bn", "mr", "gu", "pa", "or"),
             OfflineVoiceLanguages.map { it.code },
         )
     }
@@ -26,7 +26,8 @@ class DomainTest {
     fun emergencyPresetUsesLocalTemplateWhenPresent() {
         val medical = EmergencyPresets.first()
         assertTrue(medical.textFor("hi").contains("चिकित्सा"))
-        assertEquals(medical.text, medical.textFor("ta"))
+        assertTrue(medical.textFor("ta").contains("மருத்துவ"))
+        assertEquals(medical.text, medical.textFor("pa"))
     }
 
     @Test

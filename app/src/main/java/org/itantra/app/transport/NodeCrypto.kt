@@ -1,7 +1,7 @@
 package org.itantra.app.transport
 
 import android.content.Context
-import android.util.Base64
+import java.util.Base64
 import java.nio.charset.StandardCharsets
 import java.security.KeyFactory
 import java.security.KeyPair
@@ -18,11 +18,15 @@ import javax.crypto.spec.SecretKeySpec
 data class SealedPayload(val iv: String, val ciphertext: String)
 
 /** End-to-end packet sealing. Relays receive only ciphertext and routing metadata. */
-class NodeCrypto(context: Context, identityStore: String = "itantra-crypto") {
-    private val keyPair: KeyPair = loadOrCreate(context, identityStore)
+class NodeCrypto(
+    context: Context? = null,
+    identityStore: String = "itantra-crypto",
+    keyPairOverride: KeyPair? = null,
+) {
+    private val keyPair: KeyPair = keyPairOverride ?: loadOrCreate(context, identityStore)
     val publicKey: String = encode(keyPair.public.encoded)
 
-    fun seal(plaintext: String, recipientPublicKey: String, context: String): SealedPayload {
+    fun seal(plaintext: String, recipientPublicKey: String, context: String, binary: Boolean = false, stcts: Boolean = false): SealedPayload {
         val recipient = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(decode(recipientPublicKey)))
         val agreement = KeyAgreement.getInstance("ECDH").apply {
             init(keyPair.private)
@@ -34,7 +38,11 @@ class NodeCrypto(context: Context, identityStore: String = "itantra-crypto") {
             init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
             updateAAD(context.toByteArray(StandardCharsets.UTF_8))
         }
-        return SealedPayload(encode(iv), encode(cipher.doFinal(plaintext.toByteArray(StandardCharsets.UTF_8))))
+        val content = if (stcts) runCatching { org.itantra.stcts.StctsSpeechCodec.encode(plaintext) }.getOrNull() else null
+        runCatching {
+            if (stcts) android.util.Log.i("ITantraSTCTS", "seal actualStcts=${content != null} ivBytes=12 authenticationTagBytes=16")
+        }
+        return SealedPayload(encode(iv), encode(cipher.doFinal(content ?: org.itantra.wire.BinarySpeechPayload.encode(plaintext, binary))))
     }
 
     fun open(payload: SealedPayload, senderPublicKey: String, context: String): String {
@@ -48,34 +56,39 @@ class NodeCrypto(context: Context, identityStore: String = "itantra-crypto") {
             init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, decode(payload.iv)))
             updateAAD(context.toByteArray(StandardCharsets.UTF_8))
         }
-        return String(cipher.doFinal(decode(payload.ciphertext)), StandardCharsets.UTF_8)
+        val content = cipher.doFinal(decode(payload.ciphertext))
+        return if (org.itantra.stcts.StctsSpeechCodec.isPacket(content)) org.itantra.stcts.StctsSpeechCodec.decode(content)
+        else org.itantra.wire.BinarySpeechPayload.decode(content)
     }
 
     private fun deriveKey(sharedSecret: ByteArray, context: String): ByteArray = MessageDigest
         .getInstance("SHA-256")
         .digest(sharedSecret + "iTantra-sealed-v1".toByteArray() + context.toByteArray())
 
-    private fun loadOrCreate(context: Context, identityStore: String): KeyPair {
-        val preferences = context.getSharedPreferences(identityStore, Context.MODE_PRIVATE)
-        val storedPrivate = preferences.getString("ec-private", null)
-        val storedPublic = preferences.getString("ec-public", null)
-        if (storedPrivate != null && storedPublic != null) {
-            runCatching {
-                val factory = KeyFactory.getInstance("EC")
-                return KeyPair(
-                    factory.generatePublic(X509EncodedKeySpec(decode(storedPublic))),
-                    factory.generatePrivate(PKCS8EncodedKeySpec(decode(storedPrivate))),
-                )
+    private fun loadOrCreate(context: Context?, identityStore: String): KeyPair {
+        if (context != null) {
+            val preferences = context.getSharedPreferences(identityStore, Context.MODE_PRIVATE)
+            val storedPrivate = preferences.getString("ec-private", null)
+            val storedPublic = preferences.getString("ec-public", null)
+            if (storedPrivate != null && storedPublic != null) {
+                runCatching {
+                    val factory = KeyFactory.getInstance("EC")
+                    return KeyPair(
+                        factory.generatePublic(X509EncodedKeySpec(decode(storedPublic))),
+                        factory.generatePrivate(PKCS8EncodedKeySpec(decode(storedPrivate))),
+                    )
+                }
             }
+            val generated = KeyPairGenerator.getInstance("EC").apply { initialize(256) }.generateKeyPair()
+            preferences.edit()
+                .putString("ec-private", encode(generated.private.encoded))
+                .putString("ec-public", encode(generated.public.encoded))
+                .apply()
+            return generated
         }
-        val generated = KeyPairGenerator.getInstance("EC").apply { initialize(256) }.generateKeyPair()
-        preferences.edit()
-            .putString("ec-private", encode(generated.private.encoded))
-            .putString("ec-public", encode(generated.public.encoded))
-            .apply()
-        return generated
+        return KeyPairGenerator.getInstance("EC").apply { initialize(256) }.generateKeyPair()
     }
 
-    private fun encode(value: ByteArray): String = Base64.encodeToString(value, Base64.NO_WRAP)
-    private fun decode(value: String): ByteArray = Base64.decode(value, Base64.NO_WRAP)
+    private fun encode(value: ByteArray): String = Base64.getEncoder().encodeToString(value)
+    private fun decode(value: String): ByteArray = Base64.getDecoder().decode(value)
 }

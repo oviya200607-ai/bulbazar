@@ -27,6 +27,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.itantra.app.model.MessagePriority
 import org.itantra.app.model.RadioMessage
+import org.itantra.wire.SessionWire
+import android.util.Log
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.util.UUID
@@ -37,6 +39,7 @@ import java.util.concurrent.atomic.AtomicLong
 /** One-to-one offline Bluetooth Classic RFCOMM bearer for the iTantra wire protocol. */
 class BluetoothTransport(private val context: Context) {
     companion object {
+        private const val TAG = "ITantraBluetooth"
         val SERVICE_UUID: UUID = UUID.fromString("f04b7d2e-3181-4f31-9e36-26173000a11e")
         private const val SERVICE_NAME = "iTantra Offline Link"
     }
@@ -76,6 +79,23 @@ class BluetoothTransport(private val context: Context) {
     val readReceipts = _readReceipts.asSharedFlow()
     private val _probeResults = MutableSharedFlow<Long>(extraBufferCapacity = 8)
     val probeResults = _probeResults.asSharedFlow()
+    private val _messageTxBytes = MutableStateFlow<Map<String, Long>>(emptyMap())
+    val messageTxBytes = _messageTxBytes.asStateFlow()
+
+    @Synchronized private fun recordMessageWrite(raw: String, bytes: Int, messageId: String? = null) {
+        val id = messageId ?: if (org.itantra.wire.SnetraPacketCodec.isSnetraPacket(raw)) {
+            org.itantra.wire.SnetraPacketCodec.extractId(raw)
+        } else {
+            val json = runCatching { org.json.JSONObject(PacketCompression.decode(raw)) }.getOrNull() ?: return
+            if (json.optString("type") !in setOf("message", "sealed-message")) return
+            json.optString("id")
+        }
+        if (id.isNullOrBlank()) return
+        val counts = _messageTxBytes.value.toMutableMap()
+        counts[id] = (counts[id] ?: 0L) + bytes
+        while (counts.size > 4096) counts.remove(counts.keys.first())
+        _messageTxBytes.value = counts
+    }
 
     private var registered = false
     private var serverSocket: BluetoothServerSocket? = null
@@ -87,6 +107,7 @@ class BluetoothTransport(private val context: Context) {
         val raw: String,
         val emergency: Boolean,
         val sequence: Long,
+        val messageId: String? = null,
     ) : Comparable<OutboundFrame> {
         override fun compareTo(other: OutboundFrame): Int {
             if (emergency != other.emergency) return if (emergency) -1 else 1
@@ -102,6 +123,11 @@ class BluetoothTransport(private val context: Context) {
         var remoteName: String = safeDeviceName(socket.remoteDevice)
         var remoteLanguage: String = "hi"
         var remotePublicKey: String? = null
+        @Volatile var compactWire = false
+        @Volatile var sessionWire = false
+        @Volatile var binarySpeech = false
+        @Volatile var stcts = false
+        private val wire = SessionWire()
 
         fun start() {
             enqueue(MessageCodec.encodeHello(nodeId, nodeName, preferredLanguage, crypto.publicKey), true)
@@ -110,8 +136,11 @@ class BluetoothTransport(private val context: Context) {
                     val output = DataOutputStream(socket.outputStream)
                     while (isActive && socket.isConnected) {
                         val frame = queue.poll(500, TimeUnit.MILLISECONDS) ?: continue
-                        output.writeUTF(frame.raw)
-                        output.flush()
+                        synchronized(output) {
+                            val bytes = wire.write(output, frame.raw, compactWire, sessionWire, PacketCompression.decode(frame.raw))
+                            output.flush()
+                            recordMessageWrite(frame.raw, bytes, frame.messageId)
+                        }
                     }
                 } catch (_: Exception) {
                 } finally {
@@ -121,7 +150,9 @@ class BluetoothTransport(private val context: Context) {
             readerJob = scope.launch {
                 try {
                     val input = DataInputStream(socket.inputStream)
-                    while (isActive && socket.isConnected) handleFrame(this@Session, MessageCodec.decodeFrame(input.readUTF()))
+                    while (isActive && socket.isConnected) {
+                        handleFrame(this@Session, MessageCodec.decodeFrame(wire.read(input, sessionWire)))
+                    }
                 } catch (_: Exception) {
                 } finally {
                     onSessionClosed(this@Session)
@@ -129,8 +160,8 @@ class BluetoothTransport(private val context: Context) {
             }
         }
 
-        fun enqueue(raw: String, emergency: Boolean) {
-            queue.offer(OutboundFrame(raw, emergency, sequence.incrementAndGet()))
+        fun enqueue(raw: String, emergency: Boolean, messageId: String? = null) {
+            queue.offer(OutboundFrame(raw, emergency, sequence.incrementAndGet(), messageId))
         }
 
         fun close() {
@@ -143,7 +174,12 @@ class BluetoothTransport(private val context: Context) {
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(receiverContext: Context, intent: Intent) {
             when (intent.action) {
-                BluetoothDevice.ACTION_FOUND -> intent.bluetoothDevice()?.let(::addPeer)
+                BluetoothDevice.ACTION_FOUND, BluetoothDevice.ACTION_NAME_CHANGED -> {
+                    intent.bluetoothDevice()?.let { device ->
+                        val extraName = intent.getStringExtra(BluetoothDevice.EXTRA_NAME)
+                        addPeer(device, extraName)
+                    }
+                }
                 BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> if (_state.value.status == DirectLinkStatus.DISCOVERING) {
                     _state.value = _state.value.copy(
                         detail = if (_peers.value.isEmpty()) "No phones found · make Phone B visible, then scan again"
@@ -161,6 +197,7 @@ class BluetoothTransport(private val context: Context) {
         if (registered || adapter == null) return
         val filter = IntentFilter().apply {
             addAction(BluetoothDevice.ACTION_FOUND)
+            addAction(BluetoothDevice.ACTION_NAME_CHANGED)
             addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
             addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
         }
@@ -202,14 +239,20 @@ class BluetoothTransport(private val context: Context) {
             isRelayOwner = true,
         )
         serverJob = scope.launch {
-            try {
-                serverSocket = currentAdapter.listenUsingRfcommWithServiceRecord(SERVICE_NAME, SERVICE_UUID)
-                val accepted = serverSocket?.accept() ?: return@launch
-                serverSocket?.close()
-                serverSocket = null
-                attach(accepted, isHost = true)
-            } catch (error: Exception) {
-                if (isActive) fail("Bluetooth receive failed: ${error.message ?: error.javaClass.simpleName}")
+            while (isActive) {
+                try {
+                    val server = currentAdapter.listenUsingRfcommWithServiceRecord(SERVICE_NAME, SERVICE_UUID)
+                    serverSocket = server
+                    val accepted = server.accept() ?: break
+                    server.close()
+                    serverSocket = null
+                    attach(accepted, isHost = true)
+                    break
+                } catch (error: Exception) {
+                    if (!isActive) break
+                    Log.w(TAG, "Bluetooth receive retry: ${error.message ?: error.javaClass.simpleName}")
+                    kotlinx.coroutines.delay(1200L)
+                }
             }
         }
     }
@@ -233,25 +276,61 @@ class BluetoothTransport(private val context: Context) {
             activePeerAddress = peer.address,
         )
         connectJob = scope.launch {
-            val socket = runCatching {
-                currentAdapter.getRemoteDevice(peer.address).createRfcommSocketToServiceRecord(SERVICE_UUID).apply { connect() }
-            }.getOrElse {
-                fail("Could not connect · make Phone B visible and tap Wait on Phone B first")
-                return@launch
+            var connectedSocket: BluetoothSocket? = null
+            var lastError: Exception? = null
+            for (attempt in 1..4) {
+                if (!isActive) return@launch
+                val result = runCatching {
+                    val device = currentAdapter.getRemoteDevice(peer.address)
+                    device.createRfcommSocketToServiceRecord(SERVICE_UUID).apply {
+                        connect()
+                    }
+                }
+                if (result.isSuccess) {
+                    connectedSocket = result.getOrNull()
+                    break
+                }
+                lastError = result.exceptionOrNull() as? Exception
+                Log.w(TAG, "Bluetooth connect attempt $attempt failed: ${lastError?.message}")
+                if (attempt < 4) {
+                    _state.value = _state.value.copy(
+                        detail = "Connecting (attempt ${attempt + 1}/4) · approve pairing on both phones",
+                    )
+                    kotlinx.coroutines.delay(1500L)
+                }
             }
-            attach(socket, isHost = false)
+            if (connectedSocket != null) {
+                attach(connectedSocket, isHost = false)
+            } else {
+                fail("Could not connect · make Phone B visible and tap Wait on Phone B first")
+            }
         }
     }
 
     fun send(message: RadioMessage): Boolean {
-        val active = session?.takeIf { it.remoteNodeId != null } ?: return false
-        if (message.recipientId != null && message.recipientId != active.remoteNodeId) return false
+        val active = session ?: return false
         deduplicator.markIfNew(message.id)
-        val raw = if (message.recipientId != null) {
-            val key = active.remotePublicKey ?: return false
-            runCatching { MessageCodec.encodeSealed(message, nodeId, nodeName, key, crypto, maxHops = 1) }.getOrNull() ?: return false
-        } else MessageCodec.encode(message, nodeId, nodeName, maxHops = 1)
-        active.enqueue(raw, message.priority == MessagePriority.EMERGENCY)
+        val targetRecipientId = message.recipientId ?: active.remoteNodeId
+        val raw = if (targetRecipientId != null && active.remotePublicKey != null) {
+            runCatching {
+                MessageCodec.encodeSealed(
+                    message.copy(recipientId = targetRecipientId),
+                    nodeId,
+                    nodeName,
+                    active.remotePublicKey!!,
+                    crypto,
+                    maxHops = 1,
+                    binarySpeech = active.binarySpeech,
+                    stcts = active.stcts
+                )
+            }.getOrElse {
+                Log.w(TAG, "Failed to encode sealed message, falling back to unsealed: ${it.message}")
+                MessageCodec.encode(message, nodeId, nodeName, maxHops = 1)
+            }
+        } else {
+            MessageCodec.encode(message, nodeId, nodeName, maxHops = 1)
+        }
+        active.enqueue(raw, message.priority == MessagePriority.EMERGENCY, message.id)
         return true
     }
 
@@ -309,11 +388,25 @@ class BluetoothTransport(private val context: Context) {
     private suspend fun handleFrame(source: Session, frame: WireFrame) {
         when (frame) {
             is WireFrame.Hello -> {
+                source.compactWire = frame.compactWire
+                source.sessionWire = frame.sessionWire
+                source.binarySpeech = frame.binarySpeech
+                source.stcts = frame.stcts
                 source.remoteNodeId = frame.nodeId
                 source.remoteName = frame.name
                 source.remoteLanguage = frame.languageCode
                 source.remotePublicKey = frame.publicKey
-                _contacts.value = listOf(DirectContact(frame.nodeId, frame.name, frame.languageCode, true, frame.publicKey))
+                _contacts.value = listOf(
+                    DirectContact(
+                        frame.nodeId,
+                        frame.name,
+                        frame.languageCode,
+                        true,
+                        frame.publicKey,
+                        frame.binarySpeech,
+                        frame.stcts
+                    )
+                )
                 _state.value = _state.value.copy(
                     status = DirectLinkStatus.CONNECTED,
                     peerName = frame.name,
@@ -339,15 +432,21 @@ class BluetoothTransport(private val context: Context) {
             is WireFrame.Probe -> source.enqueue(MessageCodec.encodeProbeReply(frame.id, frame.sentAtMs), true)
             is WireFrame.ProbeReply -> _probeResults.emit((System.currentTimeMillis() - frame.sentAtMs).coerceAtLeast(0))
             is WireFrame.Directory -> Unit
+            is WireFrame.SpeechCompletion -> Unit
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun addPeer(device: BluetoothDevice) {
+    private fun addPeer(device: BluetoothDevice, extraName: String? = null) {
         val address = runCatching { device.address }.getOrNull() ?: return
         val bonded = runCatching { device.bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false)
+        val name = extraName?.takeIf { it.isNotBlank() } ?: safeDeviceName(device)
+        val existing = discovered[address]
+        val resolvedName = if (existing != null && existing.name != "Bluetooth phone" && name == "Bluetooth phone") {
+            existing.name
+        } else name
         discovered[address] = DirectPeer(
-            name = safeDeviceName(device),
+            name = resolvedName,
             address = address,
             state = if (bonded) DirectPeerState.CONNECTED else DirectPeerState.AVAILABLE,
         )

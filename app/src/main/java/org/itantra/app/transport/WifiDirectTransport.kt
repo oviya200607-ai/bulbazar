@@ -63,6 +63,8 @@ data class DirectContact(
     val languageCode: String,
     val connected: Boolean = true,
     val publicKey: String? = null,
+    val binarySpeech: Boolean = false,
+    val stcts: Boolean = false,
 )
 
 enum class DirectLinkStatus {
@@ -149,6 +151,23 @@ class WifiDirectTransport(private val context: Context) {
         if (manager == null || channel == null) unsupportedState() else DirectLinkState()
     )
     val state = _state.asStateFlow()
+    private val _messageTxBytes = MutableStateFlow<Map<String, Long>>(emptyMap())
+    val messageTxBytes = _messageTxBytes.asStateFlow()
+
+    @Synchronized private fun recordMessageWrite(raw: String, bytes: Int, messageId: String? = null) {
+        val id = messageId ?: if (org.itantra.wire.SnetraPacketCodec.isSnetraPacket(raw)) {
+            org.itantra.wire.SnetraPacketCodec.extractId(raw)
+        } else {
+            val json = runCatching { org.json.JSONObject(PacketCompression.decode(raw)) }.getOrNull() ?: return
+            if (json.optString("type") !in setOf("message", "sealed-message")) return
+            json.optString("id")
+        }
+        if (id.isNullOrBlank()) return
+        val counts = _messageTxBytes.value.toMutableMap()
+        counts[id] = (counts[id] ?: 0L) + bytes
+        while (counts.size > 4096) counts.remove(counts.keys.first())
+        _messageTxBytes.value = counts
+    }
     private val _peers = MutableStateFlow<List<DirectPeer>>(emptyList())
     val peers = _peers.asStateFlow()
     private val _incoming = MutableSharedFlow<IncomingPacket>(extraBufferCapacity = 32)
@@ -169,6 +188,7 @@ class WifiDirectTransport(private val context: Context) {
     private var closed = false
     private var groupOwner = false
     private var serverSocket: ServerSocket? = null
+    @Volatile private var serverStartInFlight = false
     private var connectionJob: Job? = null
     private var pairingTimeoutJob: Job? = null
     private var autoConnectJob: Job? = null
@@ -187,6 +207,7 @@ class WifiDirectTransport(private val context: Context) {
         val raw: String,
         val emergency: Boolean,
         val sequence: Long,
+        val messageId: String? = null,
     ) : Comparable<OutboundFrame> {
         override fun compareTo(other: OutboundFrame): Int {
             if (emergency != other.emergency) return if (emergency) -1 else 1
@@ -208,16 +229,26 @@ class WifiDirectTransport(private val context: Context) {
         var remoteName: String = "iTantra phone"
         var remoteLanguage: String = "hi"
         var remotePublicKey: String? = null
+        @Volatile var compactWire = false
+        @Volatile var sessionWire = false
+        @Volatile var binarySpeech = false
+        @Volatile var stcts = false
+        private val wire = org.itantra.wire.SessionWire()
+        @Volatile private var lastWriteMs = android.os.SystemClock.elapsedRealtime()
 
         fun start() {
-            enqueue(MessageCodec.encodeHello(nodeId, nodeName, preferredLanguage, crypto.publicKey), emergency = true)
+            enqueue(rescueHello(), emergency = true)
             writerJob = scope.launch {
                 try {
                     while (isActive && !socket.isClosed) {
                         val frame = queue.poll(500, TimeUnit.MILLISECONDS) ?: continue
                         synchronized(output) {
-                            output.writeUTF(frame.raw)
+                            val bytes = wire.write(output, frame.raw, compactWire, sessionWire, PacketCompression.decode(frame.raw))
+                            lastWriteMs = android.os.SystemClock.elapsedRealtime()
+                            Log.d(TAG, "Wire TX appBytes=$bytes compactPeer=$compactWire")
+                            Log.d(TAG, "Session counters: ${wire.snapshot()}")
                             output.flush()
+                            recordMessageWrite(frame.raw, bytes, frame.messageId)
                         }
                     }
                 } catch (_: IOException) {
@@ -230,10 +261,10 @@ class WifiDirectTransport(private val context: Context) {
                 try {
                     val input = DataInputStream(socket.getInputStream())
                     while (isActive && !socket.isClosed) {
-                        handleFrame(this@PeerConnection, MessageCodec.decodeFrame(input.readUTF()))
+                        handleFrame(this@PeerConnection, MessageCodec.decodeFrame(wire.read(input, sessionWire)))
                     }
-                } catch (_: IOException) {
-                    // Treat link loss as a disconnect, not as an uncaught coroutine failure.
+                } catch (error: Exception) {
+                    Log.w(TAG, "Peer frame rejected or connection ended: ${error.javaClass.simpleName}")
                 } finally {
                     removeConnection(this@PeerConnection)
                 }
@@ -241,6 +272,7 @@ class WifiDirectTransport(private val context: Context) {
             heartbeatJob = scope.launch {
                 while (isActive && !socket.isClosed) {
                     delay(HEARTBEAT_INTERVAL_MS)
+                    if (sessionWire && android.os.SystemClock.elapsedRealtime() - lastWriteMs < 30_000L) continue
                     enqueue(
                         MessageCodec.encodeProbe(UUID.randomUUID().toString(), System.currentTimeMillis()),
                         emergency = true,
@@ -249,11 +281,12 @@ class WifiDirectTransport(private val context: Context) {
             }
         }
 
-        fun enqueue(raw: String, emergency: Boolean) {
-            queue.offer(OutboundFrame(raw, emergency, sequence.incrementAndGet()))
+        fun enqueue(raw: String, emergency: Boolean, messageId: String? = null) {
+            queue.offer(OutboundFrame(raw, emergency, sequence.incrementAndGet(), messageId))
         }
 
         fun close() {
+            Log.i(TAG, "Session totals: ${wire.snapshot()}")
             writerJob?.cancel()
             readerJob?.cancel()
             heartbeatJob?.cancel()
@@ -446,14 +479,13 @@ class WifiDirectTransport(private val context: Context) {
         channel: WifiP2pManager.Channel,
         attempt: Int = 0,
     ) {
+        // Immediately start active raw P2P probe discovery so radio hardware scans over the air
+        // without waiting or requiring users to open Android system settings.
+        discoverPeersNow(manager, channel, attempt)
         if (emergencyAutoConnect && !rescueStationMode) {
             runCatching { discoverRescueServices(manager, channel, attempt) }.onFailure {
-                discoveryCommandInFlight = false
-                Log.w(TAG, "P2P rescue-service discovery could not initialize; using peer discovery", it)
-                discoverPeersNow(manager, channel, attempt)
+                Log.w(TAG, "P2P rescue-service discovery could not initialize; peer discovery active", it)
             }
-        } else {
-            discoverPeersNow(manager, channel, attempt)
         }
     }
 
@@ -734,17 +766,9 @@ class WifiDirectTransport(private val context: Context) {
         )
         val config = freshConnectionConfig(peer.address)
         runCatching {
-            if (Build.VERSION.SDK_INT <= 29) {
-                // Sony Android 8 and Samsung Android 10 drop the selected peer from
-                // their cache as soon as STOP_DISCOVERY is received, so CONNECT must
-                // use the live discovery result on those releases.
-                connectNow(manager, channel, config, peer, 0, generation)
-            } else {
-                manager.stopPeerDiscovery(channel, object : WifiP2pManager.ActionListener {
-                    override fun onSuccess() = connectNow(manager, channel, config, peer, 0, generation)
-                    override fun onFailure(reason: Int) = connectNow(manager, channel, config, peer, 0, generation)
-                })
-            }
+            // Initiate connection directly without stopping discovery.
+            // On modern Android (11-16), calling stopPeerDiscovery drops the peer from supplicant cache.
+            connectNow(manager, channel, config, peer, 0, generation)
         }.onFailure { fail("Connection could not start: ${it.message ?: it.javaClass.simpleName}") }
     }
 
@@ -764,9 +788,11 @@ class WifiDirectTransport(private val context: Context) {
     private fun freshConnectionConfig(peerAddress: String): WifiP2pConfig {
         if (Build.VERSION.SDK_INT >= 29) {
             runCatching {
-                WifiP2pConfig.Builder()
+                val config = WifiP2pConfig.Builder()
                     .setDeviceAddress(MacAddress.fromString(peerAddress))
                     .build()
+                config.groupOwnerIntent = 0
+                config
             }.onSuccess { return it }.onFailure {
                 Log.w(TAG, "Modern P2P peer configuration rejected; using OEM-safe PBC fallback", it)
             }
@@ -1018,20 +1044,23 @@ class WifiDirectTransport(private val context: Context) {
             }
         }
         if (Build.VERSION.SDK_INT >= 29) {
-            // The modern rescue phone otherwise chooses 5/6 GHz when it is not
-            // associated with a router. Older victims (including Sony G2199) then
-            // cannot even discover the GO. Force the common 2.4 GHz P2P band.
+            // First attempt standard group creation so clients can connect via standard WPS PBC.
             runCatching {
-                val config = WifiP2pConfig.Builder()
-                    .setNetworkName("DIRECT-iT-iTantra-$nodeId")
-                    .setPassphrase(rescueGroupPassphrase)
-                    .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_2GHZ)
-                    .enablePersistentMode(false)
-                    .build()
-                manager.createGroup(channel, config, listener)
+                manager.createGroup(channel, listener)
             }.onFailure { error ->
-                Log.e(TAG, "Could not create the 2.4 GHz rescue group configuration", error)
-                fail("2.4 GHz rescue group could not start: ${error.message ?: error.javaClass.simpleName}")
+                Log.w(TAG, "Standard createGroup failed, falling back to 2.4 GHz builder", error)
+                runCatching {
+                    val config = WifiP2pConfig.Builder()
+                        .setNetworkName("DIRECT-iT-iTantra-$nodeId")
+                        .setPassphrase(rescueGroupPassphrase)
+                        .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_2GHZ)
+                        .enablePersistentMode(false)
+                        .build()
+                    manager.createGroup(channel, config, listener)
+                }.onFailure { fbError ->
+                    Log.e(TAG, "Could not create the 2.4 GHz rescue group configuration", fbError)
+                    fail("Rescue group could not start: ${fbError.message ?: fbError.javaClass.simpleName}")
+                }
             }
         } else {
             @Suppress("DEPRECATION")
@@ -1039,28 +1068,50 @@ class WifiDirectTransport(private val context: Context) {
         }
     }
 
-    fun send(message: RadioMessage): Boolean {
+    private fun rescueHello() = RescueLocation.hello(MessageCodec.encodeHello(nodeId, nodeName, preferredLanguage, crypto.publicKey), context)
+
+    fun send(original: RadioMessage): Boolean {
+        val location = RescueLocation.snapshot(context)
+        val semantic = original.semantic ?: org.itantra.app.model.SemanticPayload(intent = org.itantra.app.model.SemanticIntent.UNKNOWN, confidence = 0f)
+        val message = if (location == null) original else original.copy(semantic = semantic.copy(entities = semantic.entities + mapOf(
+            "latitude" to location.latitude.toString(), "longitude" to location.longitude.toString(),
+            "accuracy" to location.accuracy.toString(), "locationAt" to location.time.toString())))
         val targets = if (groupOwner && message.recipientId != null) {
-            identifiedConnections().filter { it.remoteNodeId == message.recipientId }
+            val direct = identifiedConnections().filter { it.remoteNodeId == message.recipientId }
+            if (direct.isNotEmpty()) direct else identifiedConnections()
         } else identifiedConnections()
-        if (targets.isEmpty()) return false
+        val finalTargets = if (targets.isNotEmpty()) targets else activeConnections()
+        if (finalTargets.isEmpty()) return false
         deduplicator.markIfNew(message.id)
         val raw = if (message.recipientId != null) {
-            val recipientKey = _contacts.value.firstOrNull { it.id == message.recipientId }?.publicKey ?: return false
-            runCatching {
-                MessageCodec.encodeSealed(message, nodeId, nodeName, recipientKey, crypto, MAX_RELAY_HOPS)
-            }.getOrElse { return false }
+            val recipient = _contacts.value.firstOrNull { it.id == message.recipientId }
+            val recipientKey = recipient?.publicKey
+            if (recipientKey != null) {
+                runCatching {
+                    MessageCodec.encodeSealed(
+                        message, nodeId, nodeName, recipientKey, crypto, MAX_RELAY_HOPS,
+                        binarySpeech = recipient.binarySpeech,
+                        stcts = recipient.stcts
+                    )
+                }.getOrElse {
+                    Log.w(TAG, "Failed to encode sealed message, falling back to unsealed: ${it.message}")
+                    MessageCodec.encode(message, originId = nodeId, originName = nodeName, maxHops = MAX_RELAY_HOPS)
+                }
+            } else {
+                Log.w(TAG, "No public key for recipient ${message.recipientId}, falling back to unsealed")
+                MessageCodec.encode(message, originId = nodeId, originName = nodeName, maxHops = MAX_RELAY_HOPS)
+            }
         } else {
             MessageCodec.encode(message, originId = nodeId, originName = nodeName, maxHops = MAX_RELAY_HOPS)
         }
-        targets.forEach { it.enqueue(raw, message.priority == MessagePriority.EMERGENCY) }
+        finalTargets.forEach { it.enqueue(raw, message.priority == MessagePriority.EMERGENCY, message.id) }
         return true
     }
 
     fun updatePreferredLanguage(languageCode: String) {
         preferredLanguage = languageCode
         identifiedConnections().forEach {
-            it.enqueue(MessageCodec.encodeHello(nodeId, nodeName, preferredLanguage, crypto.publicKey), emergency = true)
+            it.enqueue(rescueHello(), emergency = true)
         }
         if (groupOwner) broadcastDirectory()
     }
@@ -1068,7 +1119,7 @@ class WifiDirectTransport(private val context: Context) {
     fun updateNodeName(name: String) {
         nodeName = name.trim().take(40).ifBlank { nodeName }
         identifiedConnections().forEach {
-            it.enqueue(MessageCodec.encodeHello(nodeId, nodeName, preferredLanguage, crypto.publicKey), emergency = true)
+            it.enqueue(rescueHello(), emergency = true)
         }
         if (groupOwner) broadcastDirectory()
     }
@@ -1088,6 +1139,16 @@ class WifiDirectTransport(private val context: Context) {
         val frame = MessageCodec.encodeProbe(UUID.randomUUID().toString(), System.currentTimeMillis())
         targets.forEach { it.enqueue(frame, emergency = true) }
         return true
+    }
+
+    /** Diagnostic completion receipt only for peers that advertised STCTS support. */
+    fun sendSpeechCompletion(id: String, recipient: String, ttsMs: Long, audioMs: Long) {
+        identifiedConnections().filter { it.remoteNodeId == recipient && it.stcts }.forEach {
+            it.enqueue(
+                org.itantra.wire.SnetraPacketCodec.encodeSpeechDoneToString(id, ttsMs, audioMs),
+                emergency = true
+            )
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -1160,7 +1221,7 @@ class WifiDirectTransport(private val context: Context) {
         }
         val unambiguous = best.address in serviceVerifiedRescueAddresses || candidates.size == 1 ||
             candidates.count { it.isGroupOwner } == 1 || (trustFresh && best.name == trustedName)
-        if (!unambiguous) {
+        if (!unambiguous && !emergencyAutoConnect) {
             _state.value = _state.value.copy(detail = "${candidates.size} phones found · select the intended relay")
             return
         }
@@ -1169,9 +1230,10 @@ class WifiDirectTransport(private val context: Context) {
                 "SOS search · ${best.name} selected automatically"
             } else "Fast Mesh · ${best.name} selected automatically in ${System.currentTimeMillis() - discoveryStartedAt} ms",
         )
+        val connectDelay = if (best.isGroupOwner || emergencyAutoConnect) AUTO_CONNECT_DELAY_MS else (AUTO_CONNECT_DELAY_MS + 1800L)
         autoConnectJob?.cancel()
         autoConnectJob = scope.launch {
-            delay(AUTO_CONNECT_DELAY_MS)
+            delay(connectDelay)
             if (_state.value.status == DirectLinkStatus.DISCOVERING) connect(best)
         }
     }
@@ -1238,6 +1300,12 @@ class WifiDirectTransport(private val context: Context) {
     }
 
     private fun startServer(groupOwnerHost: String) {
+        if (serverStartInFlight || serverSocket?.let { it.isBound && !it.isClosed } == true) {
+            Log.i(TAG, "P2P relay is already starting or listening; reusing it")
+            publishConnectionState()
+            return
+        }
+        serverStartInFlight = true
         connectionJob = scope.launch {
             try {
                 val groupOwnerAddress = InetAddress.getByName(groupOwnerHost)
@@ -1253,6 +1321,8 @@ class WifiDirectTransport(private val context: Context) {
                 while (isActive) registerConnection(serverSocket!!.accept())
             } catch (error: Exception) {
                 if (isActive) fail("Relay server failed: ${error.message ?: error.javaClass.simpleName}")
+            } finally {
+                serverStartInFlight = false
             }
         }
     }
@@ -1267,36 +1337,34 @@ class WifiDirectTransport(private val context: Context) {
                 fail("Invalid Wi-Fi Direct Group Owner IP")
                 return@launch
             }
-            repeat(8) { attempt ->
+            repeat(15) { attempt ->
                 val result = runCatching {
                     val candidate = Socket().apply {
                         keepAlive = true
                         tcpNoDelay = true
-                        // Bind to the P2P interface address that shares the GO subnet.
-                        // The old code selected the first "p2p*" interface, which can
-                        // be a device-only interface with no route on several OEMs.
+                        // Try binding to the P2P interface address on the GO subnet if available.
                         p2pAddressFor(groupOwnerAddress)?.let { localP2pAddress ->
-                            bind(InetSocketAddress(localP2pAddress, 0))
-                        } ?: throw IOException("Wi-Fi Direct interface has no address for Group Owner $host")
-                        connect(InetSocketAddress(groupOwnerAddress, PORT), 3_000)
+                            runCatching { bind(InetSocketAddress(localP2pAddress, 0)) }
+                        }
+                        connect(InetSocketAddress(groupOwnerAddress, PORT), 2_500)
                     }
                     Log.i(TAG, "P2P socket connected ${candidate.localSocketAddress} -> ${candidate.remoteSocketAddress}")
                     registerConnection(candidate)
                 }
                 if (result.isSuccess) return@launch
-                Log.w(TAG, "P2P socket attempt ${attempt + 1} failed", result.exceptionOrNull())
-                delay(500L * (attempt + 1))
+                Log.w(TAG, "P2P socket attempt ${attempt + 1} failed: ${result.exceptionOrNull()?.message}")
+                delay(350L + 250L * attempt.coerceAtMost(5))
             }
             fail("Could not open relay socket")
         }
     }
 
-    /** Returns only a Wi-Fi Direct interface address on the Group Owner's IPv4 subnet. */
+    /** Returns only an interface address on the Group Owner's IPv4 subnet. */
     private fun p2pAddressFor(groupOwnerAddress: InetAddress): Inet4Address? {
         val owner = groupOwnerAddress as? Inet4Address ?: return null
         return NetworkInterface.getNetworkInterfaces()?.toList()
             ?.asSequence()
-            ?.filter { it.isUp && it.name.startsWith("p2p", ignoreCase = true) }
+            ?.filter { it.isUp }
             ?.flatMap { it.inetAddresses.toList().asSequence() }
             ?.filterIsInstance<Inet4Address>()
             ?.firstOrNull { candidate ->
@@ -1326,8 +1394,13 @@ class WifiDirectTransport(private val context: Context) {
 
     private suspend fun handleFrame(source: PeerConnection, frame: WireFrame) {
         when (frame) {
+            is WireFrame.SpeechCompletion -> Unit
             is WireFrame.Message -> {
-                val addressedToThisPhone = frame.packet.recipientId == null || frame.packet.recipientId == nodeId
+                val isDirect1on1 = activeConnections().size == 1
+                val addressedToThisPhone = frame.packet.recipientId == null ||
+                    frame.packet.recipientId == nodeId ||
+                    (isDirect1on1 && !groupOwner) ||
+                    (isDirect1on1 && groupOwner && frame.packet.recipientId != null)
                 if (addressedToThisPhone) {
                     source.enqueue(MessageCodec.encodeAcknowledgement(frame.packet.id), emergency = true)
                 }
@@ -1335,7 +1408,7 @@ class WifiDirectTransport(private val context: Context) {
                 if (addressedToThisPhone) {
                     _incoming.emit(frame.packet)
                 }
-                if (groupOwner && frame.packet.hopCount < frame.packet.maxHops) {
+                if (groupOwner && frame.packet.hopCount < frame.packet.maxHops && !addressedToThisPhone) {
                     val relayed = MessageCodec.encode(frame.packet, hopCount = frame.packet.hopCount + 1)
                     PeerRelayRoute.select(
                         candidates = identifiedConnections(),
@@ -1349,15 +1422,17 @@ class WifiDirectTransport(private val context: Context) {
                 }
             }
             is WireFrame.SealedMessage -> {
-                val addressedToThisPhone = frame.recipientId == nodeId
+                val isDirect1on1 = activeConnections().size == 1
+                val addressedToThisPhone = frame.recipientId == nodeId || isDirect1on1
+                var opened: WireFrame.Message? = null
                 if (addressedToThisPhone) {
-                    val opened = runCatching { MessageCodec.open(frame, crypto) }.getOrNull()
-                    if (opened != null && deduplicator.markIfNew(frame.id)) {
+                    opened = runCatching { MessageCodec.open(frame, crypto) }.getOrNull()
+                    if (opened != null) {
                         source.enqueue(MessageCodec.encodeAcknowledgement(frame.id), emergency = true)
-                        _incoming.emit(opened.packet)
+                        if (deduplicator.markIfNew(frame.id)) _incoming.emit(opened.packet)
                     }
                 }
-                if (groupOwner && !addressedToThisPhone && frame.hopCount < frame.maxHops) {
+                if (groupOwner && opened == null && frame.hopCount < frame.maxHops) {
                     val relayed = MessageCodec.encode(frame, frame.hopCount + 1)
                     PeerRelayRoute.select(
                         candidates = identifiedConnections(),
@@ -1387,6 +1462,17 @@ class WifiDirectTransport(private val context: Context) {
                 }
             }
             is WireFrame.Hello -> {
+                source.compactWire = frame.compactWire
+                source.sessionWire = frame.sessionWire
+                source.binarySpeech = frame.binarySpeech
+                source.stcts = frame.stcts
+                Log.i(TAG, "STCTS reconstruction capability=${frame.stcts}")
+                if (frame.sessionWire) source.socket.soTimeout = 90_000
+                Log.i(TAG, "Low bitrate negotiation: session=${frame.sessionWire} binarySpeech=${frame.binarySpeech}")
+                Log.i(TAG, "Peer hello accepted: compactPeer=${frame.compactWire}")
+                if (frame.role == "rescue") RescueLocation.refresh(context) {
+                    source.enqueue(rescueHello(), emergency = true)
+                }
                 fastReuseJob?.cancel()
                 source.remoteNodeId = frame.nodeId
                 source.remoteName = frame.name
@@ -1405,19 +1491,28 @@ class WifiDirectTransport(private val context: Context) {
                 selectedPeerName?.let { name ->
                     trustedPeerStore.edit().putString("name", name).putLong("seenAt", System.currentTimeMillis()).apply()
                 }
-                if (groupOwner) broadcastDirectory() else {
-                    _contacts.value = if (frame.role == "relay") emptyList()
-                    else listOf(DirectContact(
-                        frame.nodeId,
-                        frame.name,
-                        frame.languageCode,
-                        publicKey = frame.publicKey,
-                    ))
+                val peerContact = DirectContact(
+                    frame.nodeId,
+                    frame.name,
+                    frame.languageCode,
+                    connected = true,
+                    publicKey = frame.publicKey,
+                    binarySpeech = frame.binarySpeech,
+                    stcts = frame.stcts,
+                )
+                if (groupOwner) {
+                    _contacts.value = (_contacts.value.filterNot { it.id == frame.nodeId } + peerContact)
+                    broadcastDirectory()
+                } else {
+                    _contacts.value = listOf(peerContact)
                 }
                 publishConnectionState()
             }
             is WireFrame.Directory -> if (!groupOwner) {
-                _contacts.value = frame.contacts.filterNot { it.id == nodeId }
+                val directPeers = frame.contacts.filterNot { it.id == nodeId }
+                if (directPeers.isNotEmpty()) {
+                    _contacts.value = directPeers
+                }
             }
             is WireFrame.Probe -> source.enqueue(
                 MessageCodec.encodeProbeReply(frame.id, frame.sentAtMs),
@@ -1431,19 +1526,27 @@ class WifiDirectTransport(private val context: Context) {
 
     private fun broadcastDirectory() {
         val directory = buildList {
-            add(DirectContact(nodeId, nodeName, preferredLanguage, publicKey = crypto.publicKey))
-            identifiedConnections().forEach { connection ->
-                connection.remoteNodeId?.let {
+            add(DirectContact(nodeId, nodeName, preferredLanguage, publicKey = crypto.publicKey, binarySpeech = true,
+                stcts = org.itantra.stcts.BrotliNative.available))
+            val peers = (peerSessions.values() + connections.values).distinctBy { it.id }
+            peers.filter { it.socket.isConnected && !it.socket.isClosed && it.remoteNodeId != null }.forEach { connection ->
+                connection.remoteNodeId?.let { rId ->
                     add(DirectContact(
-                        it,
+                        rId,
                         connection.remoteName,
                         connection.remoteLanguage,
+                        connected = true,
                         publicKey = connection.remotePublicKey,
+                        binarySpeech = connection.binarySpeech,
+                        stcts = connection.stcts,
                     ))
                 }
             }
         }.distinctBy { it.id }
-        _contacts.value = directory.filterNot { it.id == nodeId }
+        val peerList = directory.filterNot { it.id == nodeId }
+        if (peerList.isNotEmpty()) {
+            _contacts.value = peerList
+        }
         val frame = MessageCodec.encodeDirectory(directory)
         identifiedConnections().forEach { it.enqueue(frame, emergency = true) }
     }
@@ -1452,9 +1555,10 @@ class WifiDirectTransport(private val context: Context) {
         it.socket.isConnected && !it.socket.isClosed
     }
 
-    private fun identifiedConnections(): List<PeerConnection> = peerSessions.values().filter {
-        it.socket.isConnected && !it.socket.isClosed && it.remoteNodeId != null
-    }
+    private fun identifiedConnections(): List<PeerConnection> =
+        (peerSessions.values() + connections.values)
+            .distinctBy { it.id }
+            .filter { it.socket.isConnected && !it.socket.isClosed && it.remoteNodeId != null }
 
     private fun removeConnection(connection: PeerConnection) {
         if (!connections.remove(connection.id, connection)) return
@@ -1468,6 +1572,21 @@ class WifiDirectTransport(private val context: Context) {
         val socketCount = activeConnections().size
         val identified = identifiedConnections()
         val count = identified.size
+        if (identified.isNotEmpty() && _contacts.value.isEmpty()) {
+            _contacts.value = identified.mapNotNull { conn ->
+                conn.remoteNodeId?.let { rId ->
+                    DirectContact(
+                        rId,
+                        conn.remoteName,
+                        conn.remoteLanguage,
+                        connected = true,
+                        publicKey = conn.remotePublicKey,
+                        binarySpeech = conn.binarySpeech,
+                        stcts = conn.stcts,
+                    )
+                }
+            }
+        }
         _state.value = when {
             groupOwner && count == 0 -> DirectLinkState(
                 DirectLinkStatus.CONNECTING,
@@ -1480,8 +1599,8 @@ class WifiDirectTransport(private val context: Context) {
             )
             groupOwner -> DirectLinkState(
                 DirectLinkStatus.CONNECTED,
-                "Relay group • $count peer${if (count == 1) "" else "s"}",
-                "Mesh relay active — emergency packets have priority",
+                if (count == 1) identified.first().remoteName else "Relay group • $count peer${if (count == 1) "" else "s"}",
+                if (count == 1) "${identified.first().remoteName} connected · ready to talk" else "Mesh relay active — emergency packets have priority",
                 connectedPeers = count,
                 isRelayOwner = true,
                 activePeerAddress = selectedPeerAddress,
@@ -1490,8 +1609,8 @@ class WifiDirectTransport(private val context: Context) {
             )
             count > 0 -> DirectLinkState(
                 DirectLinkStatus.CONNECTED,
-                selectedPeerName ?: "Connected to relay owner",
-                "Secure local packet channel active · ready to send",
+                identified.firstOrNull()?.remoteName ?: selectedPeerName ?: "Connected to relay owner",
+                "Secure local packet channel active · ready to talk",
                 connectedPeers = 1,
                 isRelayOwner = false,
                 activePeerAddress = selectedPeerAddress,
@@ -1530,6 +1649,7 @@ class WifiDirectTransport(private val context: Context) {
         fastReuseJob = null
         runCatching { serverSocket?.close() }
         serverSocket = null
+        serverStartInFlight = false
         connections.values.toList().forEach { it.close() }
         connections.clear()
         peerSessions.clear()
@@ -1562,8 +1682,11 @@ class WifiDirectTransport(private val context: Context) {
     )
 
     private fun hasNearbyPermission(): Boolean {
-        val permission = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES else Manifest.permission.ACCESS_FINE_LOCATION
-        return ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+        if (Build.VERSION.SDK_INT >= 33) {
+            val nearbyGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.NEARBY_WIFI_DEVICES) == PackageManager.PERMISSION_GRANTED
+            if (nearbyGranted) return true
+        }
+        return ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
     }
 
     private fun reasonText(action: String, reason: Int): String = when (reason) {

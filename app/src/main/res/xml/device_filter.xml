@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Espressif Systems (ESP32-S3 native USB-CDC) -->
+    <usb-device vendor-id="12346" /> <!-- 0x303A -->
+    <!-- Seeed Studio (XIAO ESP32S3) -->
+    <usb-device vendor-id="10374" /> <!-- 0x2886 -->
+    <!-- Standard USB CDC ACM Communication Devices -->
+    <usb-device class="2" subclass="2" />
+</resources>

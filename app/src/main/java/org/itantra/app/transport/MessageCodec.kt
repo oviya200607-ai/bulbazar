@@ -4,6 +4,7 @@ import org.itantra.app.model.MessagePriority
 import org.itantra.app.model.RadioMessage
 import org.itantra.app.model.SemanticIntent
 import org.itantra.app.model.SemanticPayload
+import org.itantra.wire.SnetraPacketCodec
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -57,39 +58,35 @@ object MessageCodec {
         recipientPublicKey: String,
         crypto: NodeCrypto,
         maxHops: Int = 4,
+        binarySpeech: Boolean = false,
+        stcts: Boolean = false,
     ): String {
         val recipientId = requireNotNull(message.recipientId) { "Sealed packets require one recipient" }
         val context = sealedContext(message.id, originId, recipientId)
         val plaintext = encode(message, originId, originName, hopCount = 0, maxHops = maxHops)
-        val sealed = crypto.seal(plaintext, recipientPublicKey, context)
-        return JSONObject().apply {
-            put("v", 4)
-            put("type", "sealed-message")
-            put("id", message.id)
-            put("sentAt", message.sentAtMs)
-            put("origin", originId)
-            put("to", recipientId)
-            put("hop", 0)
-            put("maxHops", maxHops.coerceIn(1, 8))
-            put("senderKey", crypto.publicKey)
-            put("iv", sealed.iv)
-            put("ciphertext", sealed.ciphertext)
-        }.toString()
+        val sealed = crypto.seal(plaintext, recipientPublicKey, context, binarySpeech, stcts)
+        return SnetraPacketCodec.encodeSealedToString(
+            id = message.id,
+            sentAtMs = message.sentAtMs,
+            originId = originId,
+            recipientId = recipientId,
+            hopCount = 0,
+            maxHops = maxHops.coerceIn(1, 8),
+            senderPublicKey = crypto.publicKey,
+            payload = sealed,
+        )
     }
 
-    fun encode(frame: WireFrame.SealedMessage, hopCount: Int): String = JSONObject().apply {
-        put("v", 4)
-        put("type", "sealed-message")
-        put("id", frame.id)
-        put("sentAt", frame.sentAtMs)
-        put("origin", frame.originId)
-        put("to", frame.recipientId)
-        put("hop", hopCount.coerceAtLeast(0))
-        put("maxHops", frame.maxHops.coerceIn(1, 8))
-        put("senderKey", frame.senderPublicKey)
-        put("iv", frame.payload.iv)
-        put("ciphertext", frame.payload.ciphertext)
-    }.toString()
+    fun encode(frame: WireFrame.SealedMessage, hopCount: Int): String = SnetraPacketCodec.encodeSealedToString(
+        id = frame.id,
+        sentAtMs = frame.sentAtMs,
+        originId = frame.originId,
+        recipientId = frame.recipientId,
+        hopCount = hopCount.coerceAtLeast(0),
+        maxHops = frame.maxHops.coerceIn(1, 8),
+        senderPublicKey = frame.senderPublicKey,
+        payload = frame.payload,
+    )
 
     fun open(frame: WireFrame.SealedMessage, crypto: NodeCrypto): WireFrame.Message {
         val plaintext = crypto.open(
@@ -115,46 +112,27 @@ object MessageCodec {
         semantic: SemanticPayload?,
         recipientId: String?,
         recipientName: String,
-    ): String = PacketCompression.encode(JSONObject().apply {
-        put("v", 3)
-        put("type", "message")
-        put("id", id)
-        put("text", text)
-        put("src", sourceLanguage)
-        put("dst", targetLanguage)
-        put("priority", priority.name)
-        put("sentAt", sentAtMs)
-        put("origin", originId)
-        put("originName", originName)
-        put("hop", hopCount.coerceAtLeast(0))
-        put("maxHops", maxHops.coerceIn(1, 8))
-        put("to", recipientId ?: "*")
-        put("toName", recipientName)
-        semantic?.let { payload ->
-            put("semantic", JSONObject().apply {
-                put("schema", payload.schemaVersion)
-                put("intent", payload.intent.wireCode)
-                put("confidence", payload.confidence.toDouble())
-                put("entities", JSONObject(payload.entities))
-                put("flags", JSONArray(payload.safetyFlags.toList()))
-                put("compactBytes", payload.compactBytes)
-            })
-        }
-    }.toString())
+    ): String = SnetraPacketCodec.encodeMessageToString(
+        id = id,
+        text = text,
+        sourceLanguage = sourceLanguage,
+        targetLanguage = targetLanguage,
+        priority = priority,
+        sentAtMs = sentAtMs,
+        originId = originId,
+        originName = originName,
+        hopCount = hopCount,
+        maxHops = maxHops,
+        semantic = semantic,
+        recipientId = recipientId,
+        recipientName = recipientName,
+    )
 
-    fun encodeAcknowledgement(messageId: String): String = JSONObject().apply {
-        put("v", 3)
-        put("type", "ack")
-        put("id", messageId)
-        put("receivedAt", System.currentTimeMillis())
-    }.toString()
+    fun encodeAcknowledgement(messageId: String): String =
+        SnetraPacketCodec.encodeAckToString(messageId)
 
-    fun encodeReadReceipt(messageId: String, readAtMs: Long = System.currentTimeMillis()): String = JSONObject().apply {
-        put("v", 4)
-        put("type", "read")
-        put("id", messageId)
-        put("readAt", readAtMs)
-    }.toString()
+    fun encodeReadReceipt(messageId: String, readAtMs: Long = System.currentTimeMillis()): String =
+        SnetraPacketCodec.encodeReadReceiptToString(messageId, readAtMs)
 
     fun encodeHello(nodeId: String, name: String, languageCode: String, publicKey: String? = null): String = JSONObject().apply {
         put("v", if (publicKey == null) 3 else 4)
@@ -163,6 +141,10 @@ object MessageCodec {
         put("name", name)
         put("language", languageCode)
         publicKey?.let { put("publicKey", it) }
+        put("wire", org.itantra.wire.CompactWire.CAPABILITY)
+        put("session", org.itantra.wire.SessionWire.CAPABILITY)
+        put("speech", org.itantra.wire.BinarySpeechPayload.CAPABILITY)
+        if (org.itantra.stcts.BrotliNative.available) put("stcts", org.itantra.stcts.StctsSpeechCodec.CAPABILITY)
     }.toString()
 
     fun encodeDirectory(contacts: List<DirectContact>): String = JSONObject().apply {
@@ -175,36 +157,39 @@ object MessageCodec {
                     put("name", contact.name)
                     put("language", contact.languageCode)
                     contact.publicKey?.let { put("publicKey", it) }
+                    if (contact.binarySpeech) put("speech", org.itantra.wire.BinarySpeechPayload.CAPABILITY)
+                    if (contact.stcts) put("stcts", org.itantra.stcts.StctsSpeechCodec.CAPABILITY)
                 })
             }
         })
     }.toString()
 
-    fun encodeProbe(id: String, sentAtMs: Long): String = JSONObject().apply {
-        put("v", 3)
-        put("type", "probe")
-        put("id", id)
-        put("sentAt", sentAtMs)
-    }.toString()
+    fun encodeProbe(id: String, sentAtMs: Long): String =
+        SnetraPacketCodec.encodeProbeToString(id, sentAtMs)
 
-    fun encodeProbeReply(id: String, sentAtMs: Long): String = JSONObject().apply {
-        put("v", 3)
-        put("type", "probe-reply")
-        put("id", id)
-        put("sentAt", sentAtMs)
-    }.toString()
+    fun encodeProbeReply(id: String, sentAtMs: Long): String =
+        SnetraPacketCodec.encodeProbeReplyToString(id, sentAtMs)
 
     fun decodeFrame(raw: String): WireFrame {
+        if (SnetraPacketCodec.isSnetraPacket(raw)) {
+            val frame = SnetraPacketCodec.decodeFrame(raw)
+            if (frame != null) return frame
+        }
         val decodedRaw = PacketCompression.decode(raw)
         val json = JSONObject(decodedRaw)
         val version = json.optInt("v", 1)
         require(version in 1..4) { "Unsupported packet version" }
         when (json.optString("type", "message")) {
+            "speech-done" -> return WireFrame.SpeechCompletion(json.getString("id"))
             "ack" -> return WireFrame.Acknowledgement(json.getString("id"), json.getLong("receivedAt"))
             "read" -> return WireFrame.ReadReceipt(json.getString("id"), json.getLong("readAt"))
             "hello" -> return WireFrame.Hello(
                 json.getString("node"), json.optString("name", "iTantra phone"), json.optString("language", "hi"),
                 json.optString("publicKey").takeIf { it.isNotBlank() }, json.optString("role", "phone"),
+                json.optString("wire") == org.itantra.wire.CompactWire.CAPABILITY,
+                json.optString("session") == org.itantra.wire.SessionWire.CAPABILITY,
+                json.optString("speech") == org.itantra.wire.BinarySpeechPayload.CAPABILITY,
+                json.optString("stcts") == org.itantra.stcts.StctsSpeechCodec.CAPABILITY,
             )
             "sealed-message" -> return WireFrame.SealedMessage(
                 id = json.getString("id"),
@@ -226,6 +211,8 @@ object MessageCodec {
                             item.optString("name", "iTantra phone"),
                             item.optString("language", "hi"),
                             publicKey = item.optString("publicKey").takeIf { it.isNotBlank() },
+                            binarySpeech = item.optString("speech") == org.itantra.wire.BinarySpeechPayload.CAPABILITY,
+                            stcts = item.optString("stcts") == org.itantra.stcts.StctsSpeechCodec.CAPABILITY,
                         ))
                     }
                 })
@@ -279,56 +266,12 @@ object MessageCodec {
 
 /** Deflate only when it produces a smaller radio frame; decoding is bounded against zip bombs. */
 object PacketCompression {
-    private const val PREFIX = "~z1:"
-    private const val MINIMUM_INPUT_BYTES = 320
-    private const val MAXIMUM_DECOMPRESSED_BYTES = 64 * 1024
-
-    fun encode(raw: String): String {
-        val input = raw.toByteArray(Charsets.UTF_8)
-        if (input.size < MINIMUM_INPUT_BYTES) return raw
-        val deflater = Deflater(Deflater.BEST_SPEED, true)
-        return try {
-            deflater.setInput(input)
-            deflater.finish()
-            val output = ByteArrayOutputStream(input.size / 2)
-            val buffer = ByteArray(1024)
-            while (!deflater.finished()) {
-                val count = deflater.deflate(buffer)
-                if (count <= 0) break
-                output.write(buffer, 0, count)
-            }
-            val candidate = PREFIX + Base64.getUrlEncoder().withoutPadding().encodeToString(output.toByteArray())
-            if (candidate.toByteArray(Charsets.UTF_8).size + 8 < input.size) candidate else raw
-        } finally {
-            deflater.end()
-        }
-    }
-
-    fun decode(wire: String): String {
-        if (!wire.startsWith(PREFIX)) return wire
-        val compressed = Base64.getUrlDecoder().decode(wire.substring(PREFIX.length))
-        val inflater = Inflater(true)
-        return try {
-            inflater.setInput(compressed)
-            val output = ByteArrayOutputStream(compressed.size * 2)
-            val buffer = ByteArray(1024)
-            while (!inflater.finished()) {
-                val count = inflater.inflate(buffer)
-                if (count == 0) {
-                    require(inflater.needsInput()) { "Invalid compressed packet" }
-                    break
-                }
-                require(output.size() + count <= MAXIMUM_DECOMPRESSED_BYTES) { "Packet exceeds decompression limit" }
-                output.write(buffer, 0, count)
-            }
-            output.toString(Charsets.UTF_8.name())
-        } finally {
-            inflater.end()
-        }
-    }
+    fun encode(raw: String): String = org.itantra.wire.SemanticTextCodec.encode(raw)
+    fun decode(wire: String): String = org.itantra.wire.SemanticTextCodec.decode(wire)
 }
 
 sealed interface WireFrame {
+    data class SpeechCompletion(val id: String) : WireFrame
     data class Message(val packet: IncomingPacket) : WireFrame
     data class Acknowledgement(val messageId: String, val receivedAtMs: Long) : WireFrame
     data class ReadReceipt(val messageId: String, val readAtMs: Long) : WireFrame
@@ -338,6 +281,10 @@ sealed interface WireFrame {
         val languageCode: String,
         val publicKey: String? = null,
         val role: String = "phone",
+        val compactWire: Boolean = false,
+        val sessionWire: Boolean = false,
+        val binarySpeech: Boolean = false,
+        val stcts: Boolean = false,
     ) : WireFrame
     data class Directory(val contacts: List<DirectContact>) : WireFrame
     data class SealedMessage(

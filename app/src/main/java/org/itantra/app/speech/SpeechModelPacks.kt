@@ -15,12 +15,17 @@ data class SpeechLanguagePack(
 /** The voice catalogue is deliberately limited to the six reliable offline languages. */
 object SpeechModelCatalog {
     val languages = listOf(
-        SpeechLanguagePack("en", "English", "Whisper INT8", "Piper Lessac"),
-        SpeechLanguagePack("hi", "Hindi", "Whisper INT8", "Piper Priyamvada"),
-        SpeechLanguagePack("kn", "Kannada", "Whisper INT8", "AI4Bharat Rasa VITS"),
-        SpeechLanguagePack("ml", "Malayalam", "Whisper INT8", "AI4Bharat Rasa VITS"),
-        SpeechLanguagePack("ta", "Tamil", "Whisper INT8", "AI4Bharat Rasa VITS"),
-        SpeechLanguagePack("te", "Telugu", "Whisper INT8", "AI4Bharat Rasa VITS"),
+        SpeechLanguagePack("en", "English", "Whisper Small INT8 mobile", "Piper Lessac"),
+        SpeechLanguagePack("hi", "Hindi", "AI4Bharat IndicConformer 600M INT8", "Piper Priyamvada"),
+        SpeechLanguagePack("kn", "Kannada", "AI4Bharat IndicConformer 600M INT8", "AI4Bharat Rasa VITS"),
+        SpeechLanguagePack("ml", "Malayalam", "AI4Bharat IndicConformer 600M INT8", "AI4Bharat Rasa VITS"),
+        SpeechLanguagePack("ta", "Tamil", "AI4Bharat IndicConformer 600M INT8", "AI4Bharat Rasa VITS"),
+        SpeechLanguagePack("te", "Telugu", "AI4Bharat IndicConformer 600M INT8", "AI4Bharat Rasa VITS"),
+        SpeechLanguagePack("bn", "Bengali", "AI4Bharat IndicConformer 600M INT8", "AI4Bharat Rasa VITS"),
+        SpeechLanguagePack("mr", "Marathi", "AI4Bharat IndicConformer 600M INT8", "AI4Bharat Rasa VITS"),
+        SpeechLanguagePack("gu", "Gujarati", "AI4Bharat IndicConformer 600M INT8", "AI4Bharat Rasa VITS"),
+        SpeechLanguagePack("pa", "Punjabi", "AI4Bharat IndicConformer 600M INT8", "AI4Bharat Rasa VITS"),
+        SpeechLanguagePack("or", "Odia", "AI4Bharat IndicConformer 600M INT8", "AI4Bharat Rasa VITS"),
     )
 
     private val byCode = languages.associateBy { it.languageCode }

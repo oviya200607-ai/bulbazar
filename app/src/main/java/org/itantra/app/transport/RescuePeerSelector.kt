@@ -21,6 +21,8 @@ internal object RescuePeerSelector {
         if (peer.address in serviceVerifiedAddresses) score += 8_000
         if (trustFresh && peer.name == trustedName) score += 800
         if (peer.name.contains("relay", ignoreCase = true)) score += 300
+        if (peer.name.contains("itantra", ignoreCase = true)) score += 3_500
+        if (peer.name.startsWith("DIRECT-", ignoreCase = true)) score += 3_000
         score
     }
 }

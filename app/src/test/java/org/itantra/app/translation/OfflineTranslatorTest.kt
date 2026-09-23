@@ -11,7 +11,7 @@ class OfflineTranslatorTest {
     @Test
     fun criticalEnglishSpeechUsesHindiSafetyReconstruction() {
         val original = "Three injured people need a doctor near sector seven"
-        val result = OfflineTranslator.translate(original, "en", "hi", SemanticEngine.analyze(original, MessagePriority.EMERGENCY))
+        val result = OfflineTranslator.translate(original, "en", "hi", SemanticEngine.analyze(original, MessagePriority.EMERGENCY), allowSemanticSafety = true)
 
         assertEquals(TranslationMethod.SEMANTIC_SAFETY, result.method)
         assertTrue(result.text.contains("चिकित्सा"))
@@ -29,10 +29,18 @@ class OfflineTranslatorTest {
     @Test
     fun coveredEnglishSentenceGetsReadableHindiFallback() {
         val original = "Please call doctor now"
-        val result = OfflineTranslator.translate(original, "en", "hi", SemanticEngine.analyze(original))
+        val result = OfflineTranslator.translate(original, "en", "hi", SemanticEngine.analyze(original), allowSemanticSafety = true)
 
         assertEquals(TranslationMethod.SEMANTIC_SAFETY, result.method)
         assertNotEquals(original, result.text)
+    }
+
+    @Test
+    fun spokenRescuePhraseDoesNotOverwriteSpeechWithCannedSosTemplateByDefault() {
+        val original = "I am facing heartattack I need help"
+        val result = OfflineTranslator.translate(original, "en", "ta", SemanticEngine.analyze(original))
+        assertNotEquals(TranslationMethod.SEMANTIC_SAFETY, result.method)
+        assertNotEquals("உதவி தேவை.", result.text)
     }
 
     @Test
@@ -56,11 +64,61 @@ class OfflineTranslatorTest {
 
     @Test
     fun typedEnglishMessageTranslatesToEveryIndicTarget() {
-        val targets = listOf("hi", "gu", "mr", "kn", "ml", "ta", "te", "or", "bn")
+        val targets = listOf("hi", "gu", "mr", "kn", "ml", "ta", "te", "or", "bn", "pa")
         targets.forEach { target ->
             val result = OfflineTranslator.translate("I need water now", "en", target, null)
             assertEquals("target=$target", TranslationMethod.PHRASEBOOK, result.method)
             assertNotEquals("target=$target", "I need water now", result.text)
         }
+    }
+
+    @Test
+    fun englishToTeluguAndHindiTranslationWorks() {
+        val waterTe = OfflineTranslator.translate("water", "en", "te", null)
+        assertEquals(TranslationMethod.PHRASEBOOK, waterTe.method)
+        assertEquals("నీరు", waterTe.text)
+
+        val waterHi = OfflineTranslator.translate("water", "en", "hi", null)
+        assertEquals(TranslationMethod.PHRASEBOOK, waterHi.method)
+        assertEquals("पानी", waterHi.text)
+
+        val needWaterTe = OfflineTranslator.translate("I need water", "en", "te", null)
+        assertEquals(TranslationMethod.PHRASEBOOK, needWaterTe.method)
+        assertEquals("నాకు నీరు కావాలి.", needWaterTe.text)
+
+        val needWaterHi = OfflineTranslator.translate("I need water", "en", "hi", null)
+        assertEquals(TranslationMethod.PHRASEBOOK, needWaterHi.method)
+        assertEquals("मुझे पानी चाहिए।", needWaterHi.text)
+    }
+
+    @Test
+    fun indicPhrasesTranslateToEnglishBidirectionally() {
+        val hindiHello = OfflineTranslator.translate("नमस्ते", "hi", "en", null)
+        assertEquals(TranslationMethod.PHRASEBOOK, hindiHello.method)
+        assertEquals("Hello", hindiHello.text)
+
+        val hindiHowAreYou = OfflineTranslator.translate("आप कैसे हैं?", "hi", "en", null)
+        assertEquals(TranslationMethod.PHRASEBOOK, hindiHowAreYou.method)
+        assertEquals("How are you?", hindiHowAreYou.text)
+
+        val tamilHello = OfflineTranslator.translate("வணக்கம்", "ta", "en", null)
+        assertEquals(TranslationMethod.PHRASEBOOK, tamilHello.method)
+        assertEquals("Hello", tamilHello.text)
+
+        val tamilHelp = OfflineTranslator.translate("உதவி வேண்டும்", "ta", "en", null)
+        assertEquals(TranslationMethod.PHRASEBOOK, tamilHelp.method)
+        assertEquals("Assistance required.", tamilHelp.text)
+
+        val hindiSafe = OfflineTranslator.translate("सुरक्षित हैं", "hi", "en", null)
+        assertEquals(TranslationMethod.PHRASEBOOK, hindiSafe.method)
+        assertEquals("We are safe.", hindiSafe.text)
+
+        val teluguWater = OfflineTranslator.translate("నీరు", "te", "en", null)
+        assertEquals(TranslationMethod.PHRASEBOOK, teluguWater.method)
+        assertEquals("Water", teluguWater.text)
+
+        val teluguNeedWater = OfflineTranslator.translate("నాకు నీరు కావాలి.", "te", "en", null)
+        assertEquals(TranslationMethod.PHRASEBOOK, teluguNeedWater.method)
+        assertEquals("I need water.", teluguNeedWater.text)
     }
 }

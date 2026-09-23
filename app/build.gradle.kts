@@ -4,23 +4,29 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
-val appVersionName = "0.24.16"
+val appVersionName = "0.28.6"
 
 android {
     namespace = "org.itantra.app"
     compileSdk = 35
+    buildToolsVersion = "36.0.0"
 
     defaultConfig {
         applicationId = "org.itantra.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 57
+        versionCode = 72
         versionName = appVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
         // Competition phones are arm64; x86 is retained for the bundled API-26 emulator.
         ndk.abiFilters += setOf("arm64-v8a", "x86")
+        externalNativeBuild {
+            cmake {
+                cppFlags += listOf("-std=c++17", "-O3")
+            }
+        }
     }
 
     buildTypes {
@@ -43,6 +49,20 @@ android {
             matchingFallbacks += listOf("debug")
             buildConfigField("boolean", "EMBEDDED_OFFLINE_PACKS", "true")
         }
+        create("compact") {
+            initWith(getByName("debug"))
+            isDebuggable = true
+            signingConfig = signingConfigs.getByName("debug")
+            versionNameSuffix = "-compact"
+            applicationIdSuffix = ".compact"
+            matchingFallbacks += listOf("debug")
+            buildConfigField("boolean", "EMBEDDED_OFFLINE_PACKS", "false")
+            buildConfigField("boolean", "COMPACT_EDITION", "true")
+            ndk {
+                abiFilters.clear()
+                abiFilters += "arm64-v8a"
+            }
+        }
     }
 
     sourceSets.getByName("complete") {
@@ -52,15 +72,26 @@ android {
         assets.srcDir(rootProject.file(".voice-model-packs"))
     }
 
+    sourceSets.getByName("compact") {
+        res.srcDir("src/compact/res")
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
     kotlinOptions.jvmTarget = "17"
+    ndkVersion = "28.2.13676358"
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
     buildFeatures.compose = true
     buildFeatures.buildConfig = true
     packaging.resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
-    androidResources.noCompress += listOf("onnx", "data", "txt")
+    androidResources.noCompress += listOf("onnx", "data", "txt", "bin")
 }
 
 dependencies {
@@ -77,10 +108,10 @@ dependencies {
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
     implementation("net.java.dev.jna:jna:5.18.1@aar")
-    implementation("com.alphacephei:vosk-android:0.3.75@aar")
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
     // This repack keeps sherpa's JNI but shares the official ORT core below.
     implementation(files("libs/sherpa-onnx-1.13.6-no-ort.aar"))
+    implementation(files("libs/vosk-android-0.3.75.aar"))
     implementation("ai.djl:api:0.33.0") { exclude(group = "net.java.dev.jna", module = "jna") }
     implementation("ai.djl.huggingface:tokenizers:0.33.0") { exclude(group = "net.java.dev.jna", module = "jna") }
     implementation("ai.djl.android:tokenizer-native:0.33.0") { exclude(group = "net.java.dev.jna", module = "jna") }
@@ -88,6 +119,7 @@ dependencies {
     debugImplementation("androidx.compose.ui:ui-tooling")
     debugImplementation("androidx.compose.ui:ui-test-manifest")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.6.1")
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")
@@ -127,6 +159,11 @@ val requiredCompleteOfflineAssets = listOf(
     ".voice-model-packs/manifests/ml-pack.json",
     ".voice-model-packs/manifests/ta-pack.json",
     ".voice-model-packs/manifests/te-pack.json",
+    ".model-packs/indicconformer-600m-int8/nemo128.onnx",
+    ".model-packs/indicconformer-600m-int8/encoder.android.onnx",
+    ".model-packs/indicconformer-600m-int8/Constant_1970_attr__value",
+    ".model-packs/indicconformer-600m-int8/ctc_decoder.onnx",
+    ".model-packs/indicconformer-600m-int8/vocab.json",
 ).map(rootProject::file)
 
 val verifyCompleteOfflineAssets by tasks.registering {
@@ -143,9 +180,22 @@ tasks.matching { it.name == "mergeCompleteAssets" }.configureEach {
     dependsOn(verifyCompleteOfflineAssets)
 }
 
+tasks.matching { it.name == "mergeCompactAssets" }.configureEach {
+    (this as? org.gradle.api.tasks.util.PatternFilterable)?.apply {
+        exclude("**/sherpa-onnx-whisper-small/**")
+    }
+}
+
 tasks.register<Copy>("packageNamedComplete") {
     dependsOn("assembleComplete")
     from(layout.buildDirectory.file("outputs/apk/complete/app-complete.apk"))
     into(rootProject.layout.projectDirectory.dir("artifacts"))
     rename { "iTantra-v$appVersionName-complete-offline-demo.apk" }
+}
+
+tasks.register<Copy>("packageNamedCompact") {
+    dependsOn("assembleCompact")
+    from(layout.buildDirectory.file("outputs/apk/compact/app-compact.apk"))
+    into(rootProject.layout.projectDirectory.dir("artifacts"))
+    rename { "iTantra-v$appVersionName-compact-int4-demo.apk" }
 }

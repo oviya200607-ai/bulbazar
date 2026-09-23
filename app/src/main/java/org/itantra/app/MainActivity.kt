@@ -2,15 +2,20 @@ package org.itantra.app
 
 import android.Manifest
 import android.bluetooth.BluetoothAdapter
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.activity.viewModels
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -18,36 +23,58 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.itantra.app.offline.EmbeddedOfflinePackInstaller
 import org.itantra.app.offline.OfflinePackProgress
+import org.itantra.app.handsfree.HeyITantraService
+import org.itantra.app.handsfree.WifiDirectAccessibilityService
 import org.itantra.app.speech.OfflineSpeechPlayer
 import org.itantra.app.ui.ITantraApp
 import org.itantra.app.ui.ITantraViewModel
 import org.itantra.app.ui.OfflinePackPreparationScreen
+import org.itantra.app.ui.SystemUiRequest
 import org.itantra.app.ui.theme.ITantraTheme
 
 class MainActivity : ComponentActivity() {
-    private val viewModel: ITantraViewModel by viewModels()
-    private lateinit var speechPlayer: OfflineSpeechPlayer
+    private val viewModel: ITantraViewModel by lazy { RescueRuntime.model(application) }
     private var runtimeStarted = false
     private var packInstallJob: Job? = null
     private val offlinePacksReady = mutableStateOf(!BuildConfig.EMBEDDED_OFFLINE_PACKS)
     private val offlinePackProgress = mutableStateOf<OfflinePackProgress?>(null)
     private val offlinePackError = mutableStateOf<String?>(null)
+    private var handsFreeReceiverRegistered = false
+
+    private val handsFreeStatusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            intent?.getStringExtra(HeyITantraService.EXTRA_DETAIL)?.let(viewModel::updateHandsFreeDetail)
+        }
+    }
 
     private val permissionsLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { refreshPermissionState(showResult = true) }
+    ) {
+        refreshPermissionState(showResult = true)
+        HeyITantraService.restoreIfEnabled(this)
+    }
+    private val rescueLocationLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
 
     private val bluetoothDiscoverableLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
-    ) { result -> viewModel.onBluetoothDiscoverabilityResult(result.resultCode > 0) }
+    ) { result -> viewModel.onBluetoothDiscoverabilityResult(result.resultCode != RESULT_CANCELED) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = true
+            isAppearanceLightNavigationBars = true
+        }
+        if (Build.VERSION.SDK_INT >= 27) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
         // Force DJL (the translation AI) into strict offline mode so it never pings for tokenizer updates
         System.setProperty("ai.djl.offline", "true")
         if (!BuildConfig.EMBEDDED_OFFLINE_PACKS) prepareRuntime()
         setContent {
-            ITantraTheme {
+            val uiState by viewModel.uiState.collectAsState()
+            ITantraTheme(darkTheme = uiState.isDarkMode) {
                 if (offlinePacksReady.value) {
                     ITantraApp(
                         viewModel = viewModel,
@@ -71,13 +98,39 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        if (::speechPlayer.isInitialized) speechPlayer.shutdown()
+        if (handsFreeReceiverRegistered) {
+            unregisterReceiver(handsFreeStatusReceiver)
+            handsFreeReceiverRegistered = false
+        }
         super.onDestroy()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (runtimeStarted) handleSystemIntent(intent)
     }
 
     override fun onResume() {
         super.onResume()
-        if (runtimeStarted) refreshPermissionState(showResult = false)
+        viewModel.phoneVisibility(true)
+        if (runtimeStarted) {
+            startListeningService()
+            refreshPermissionState(showResult = false)
+            viewModel.refreshHandsFreeState()
+            HeyITantraService.onAppForeground(this)
+        }
+    }
+
+    override fun onPause() {
+        HeyITantraService.onAppBackground(this)
+        super.onPause()
+    }
+
+    override fun onStop() {
+        viewModel.phoneVisibility(false)
+        HeyITantraService.onAppBackground(this)
+        super.onStop()
     }
 
     private fun startEmbeddedPackInstall() {
@@ -106,13 +159,52 @@ class MainActivity : ComponentActivity() {
     private fun prepareRuntime() {
         if (runtimeStarted) return
         runtimeStarted = true
-        speechPlayer = OfflineSpeechPlayer(this, viewModel::updateTtsState)
+        startListeningService()
+        ContextCompat.registerReceiver(
+            this,
+            handsFreeStatusReceiver,
+            IntentFilter(HeyITantraService.ACTION_STATUS_CHANGED),
+            ContextCompat.RECEIVER_NOT_EXPORTED,
+        )
+        handsFreeReceiverRegistered = true
         refreshPermissionState(showResult = false)
+        val locationPrefs = getSharedPreferences("rescue-location-consent", Context.MODE_PRIVATE)
+        if (!locationPrefs.getBoolean("asked", false)) {
+            locationPrefs.edit().putBoolean("asked", true).apply()
+            rescueLocationLauncher.launch(arrayOf(Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_FINE_LOCATION))
+        }
+        HeyITantraService.restoreIfEnabled(this)
         lifecycleScope.launch {
-            viewModel.speechRequests.collect { request ->
-                speechPlayer.speak(request.text, request.languageCode, request.emergency)
+            viewModel.systemUiRequests.collect { request ->
+                when (request) {
+                    SystemUiRequest.OpenAccessibilitySettings ->
+                        WifiDirectAccessibilityService.openEnableScreen(this@MainActivity)
+                    SystemUiRequest.OpenWifiDirectAssist -> {
+                        if (!WifiDirectAccessibilityService.request(this@MainActivity)) {
+                            viewModel.updateHandsFreeDetail("Enable the Wi-Fi Direct helper once, then retry")
+                            WifiDirectAccessibilityService.openEnableScreen(this@MainActivity)
+                        }
+                    }
+                }
             }
         }
+        handleSystemIntent(intent)
+    }
+
+    private fun startListeningService() {
+        // Pack installation can finish while the user is elsewhere. Defer until visible.
+        if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) return
+        runCatching { ContextCompat.startForegroundService(this, Intent(this, RescueListeningService::class.java)) }
+            .onFailure { android.util.Log.e("ITantra", "Background listener could not start", it) }
+    }
+
+    private fun handleSystemIntent(systemIntent: Intent?) {
+        when (systemIntent?.action) {
+            HeyITantraService.ACTION_CAPTURE_COMMAND -> viewModel.beginHandsFreeCommand()
+            WifiDirectAccessibilityService.ACTION_WIFI_DIRECT_ASSIST_COMPLETE ->
+                viewModel.onWifiDirectAssistComplete()
+        }
+        if (systemIntent?.action != Intent.ACTION_MAIN) systemIntent?.action = Intent.ACTION_MAIN
     }
 
     private fun refreshPermissionState(showResult: Boolean) {
@@ -120,20 +212,16 @@ class MainActivity : ComponentActivity() {
             this,
             Manifest.permission.RECORD_AUDIO,
         ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-        val nearbyPermission = if (Build.VERSION.SDK_INT >= 33) {
-            Manifest.permission.NEARBY_WIFI_DEVICES
+        val nearbyGranted = if (Build.VERSION.SDK_INT >= 33) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.NEARBY_WIFI_DEVICES) == android.content.pm.PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED
         } else {
-            Manifest.permission.ACCESS_FINE_LOCATION
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == android.content.pm.PackageManager.PERMISSION_GRANTED
         }
-        val nearbyGranted = ContextCompat.checkSelfPermission(
-            this,
-            nearbyPermission,
-        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
         val bluetoothGranted = if (Build.VERSION.SDK_INT >= 31) {
             listOf(
                 Manifest.permission.BLUETOOTH_SCAN,
                 Manifest.permission.BLUETOOTH_CONNECT,
-                Manifest.permission.BLUETOOTH_ADVERTISE,
             ).all { permission -> ContextCompat.checkSelfPermission(this, permission) == android.content.pm.PackageManager.PERMISSION_GRANTED }
         } else nearbyGranted
         viewModel.updatePermissions(microphoneGranted, nearbyGranted, bluetoothGranted, showResult)
@@ -142,14 +230,13 @@ class MainActivity : ComponentActivity() {
     private fun requiredPermissions(): Array<String> = buildList {
         add(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.NEARBY_WIFI_DEVICES)
-        else {
-            add(Manifest.permission.ACCESS_COARSE_LOCATION)
-            add(Manifest.permission.ACCESS_FINE_LOCATION)
-        }
+        add(Manifest.permission.ACCESS_COARSE_LOCATION)
+        add(Manifest.permission.ACCESS_FINE_LOCATION)
         if (Build.VERSION.SDK_INT >= 31) {
             add(Manifest.permission.BLUETOOTH_SCAN)
             add(Manifest.permission.BLUETOOTH_CONNECT)
             add(Manifest.permission.BLUETOOTH_ADVERTISE)
         }
+        if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
     }.toTypedArray()
 }

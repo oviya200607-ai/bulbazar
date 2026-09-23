@@ -136,6 +136,7 @@ object SemanticEngine {
         "te" to ("వ్యక్తుల సంఖ్య: {value}." to "స్థానం: {value}."),
         "or" to ("ଲୋକଙ୍କ ସଂଖ୍ୟା: {value}." to "ସ୍ଥାନ: {value}."),
         "bn" to ("লোকের সংখ্যা: {value}." to "অবস্থান: {value}."),
+        "pa" to ("ਲੋਕਾਂ ਦੀ ਗਿਣਤੀ: {value}." to "ਸਥਾਨ: {value}."),
     )
 
     private fun messages(vararg values: Pair<SemanticIntent, String>) = values.toMap()
@@ -172,10 +173,17 @@ object SemanticEngine {
             SemanticIntent.GENERAL_ASSISTANCE to "సహాయం అవసరం.", SemanticIntent.MEDICAL_ASSISTANCE to "వైద్య సహాయం అవసరం.", SemanticIntent.FIRE_EMERGENCY to "అగ్ని ప్రమాదం. ప్రాంతాన్ని ఖాళీ చేసి సహాయం పంపండి.", SemanticIntent.RESCUE_TRAPPED to "వ్యక్తులు చిక్కుకున్నారు. రక్షణ అవసరం.", SemanticIntent.WATER_REQUIRED to "సురక్షిత తాగునీరు అవసరం.", SemanticIntent.EVACUATE to "ప్రాంతాన్ని వెంటనే ఖాళీ చేయండి.", SemanticIntent.LOCATION_UPDATE to "స్థాన సమాచారం అందింది.", SemanticIntent.SAFE_STATUS to "పంపిన వ్యక్తి సురక్షితంగా ఉన్నారు.", SemanticIntent.FOOD_REQUIRED to "ఆహార సహాయం అవసరం.",
         ),
         "or" to messages(
-            SemanticIntent.GENERAL_ASSISTANCE to "ସାହାଯ୍ୟ ଆବଶ୍ୟକ।", SemanticIntent.MEDICAL_ASSISTANCE to "ଚିକିତ୍ସା ସହାୟତା ଆବଶ୍ୟକ।", SemanticIntent.FIRE_EMERGENCY to "ଅଗ୍ନିକାଣ୍ଡ। ଅଞ୍ଚଳ ଖାଲି କରି ସାହାଯ୍ୟ ପଠାନ୍ତୁ।", SemanticIntent.RESCUE_TRAPPED to "ଲୋକମାନେ ଫସିଛନ୍ତି। ଉଦ୍ଧାର ଆବଶ୍ୟକ।", SemanticIntent.WATER_REQUIRED to "ନିରାପଦ ପାନୀୟ ଜଳ ଆବଶ୍ୟକ।", SemanticIntent.EVACUATE to "ତୁରନ୍ତ ଅଞ୍ଚଳ ଖାଲି କରନ୍ତୁ।", SemanticIntent.LOCATION_UPDATE to "ସ୍ଥାନ ସୂଚନା ମିଳିଲା।", SemanticIntent.SAFE_STATUS to "ପ୍ରେରକ ସୁରକ୍ଷିତ ଅଛନ୍ତି।", SemanticIntent.FOOD_REQUIRED to "ଖାଦ୍ୟ ସହାୟତା ଆବଶ୍ୟକ।",
+            SemanticIntent.GENERAL_ASSISTANCE to "ସାହାଯ୍ୟ ଆବଶ୍ୟକ।", SemanticIntent.MEDICAL_ASSISTANCE to "ଚିକିତ୍ସା ସହାୟତା ଆବଶ୍ୟକ।", SemanticIntent.FIRE_EMERGENCY to "ଅଗ୍ନିକାଣ୍ଡ। ଅଞ୍ଚଳ ଖାଲି କରି ସାହାଯ୍ୟ ପଠାନ୍ତୁ।", SemanticIntent.RESCUE_TRAPPED to "ଲୋକମାନେ ଫସିଛନ୍ତି। ଉଦ୍ଧାର ଆବଶ୍ୟକ।", SemanticIntent.WATER_REQUIRED to "ନିରାପଦ ପାନୀୟ ଜଳ ଆବଶ୍ୟକ।", SemanticIntent.EVACUATE to "ତୁରନ୍ତ ଅଞ୍ଚଳ ଖାଲି କରନ୍ତୁ।", SemanticIntent.LOCATION_UPDATE to "ସ୍ଥାନ ସୂଚନା ମିଳିଲା।", SemanticIntent.SAFE_STATUS to "ପ୍ରେਰକ ସୁରକ୍ଷିତ ଅଛନ୍ତି।", SemanticIntent.FOOD_REQUIRED to "ଖାଦ୍ୟ ସହାୟତା ଆବଶ୍ୟକ।",
         ),
         "bn" to messages(
-            SemanticIntent.GENERAL_ASSISTANCE to "সাহায্য প্রয়োজন।", SemanticIntent.MEDICAL_ASSISTANCE to "চিকিৎসা সহায়তা প্রয়োজন।", SemanticIntent.FIRE_EMERGENCY to "আগুন লেগেছে। এলাকা খালি করে সাহায্য পাঠান।", SemanticIntent.RESCUE_TRAPPED to "মানুষ আটকে আছে। উদ্ধার প্রয়োজন।", SemanticIntent.WATER_REQUIRED to "নিরাপদ পানীয় জল প্রয়োজন।", SemanticIntent.EVACUATE to "অবিলম্বে এলাকা খালি করুন।", SemanticIntent.LOCATION_UPDATE to "অবস্থানের তথ্য পাওয়া গেছে।", SemanticIntent.SAFE_STATUS to "প্রেরক নিরাপদ আছেন।", SemanticIntent.FOOD_REQUIRED to "খাদ্য সহায়তা প্রয়োজন।",
+            SemanticIntent.GENERAL_ASSISTANCE to "সাহায্য প্রয়োজন।", SemanticIntent.MEDICAL_ASSISTANCE to "চিকিৎসা সহায়তা প্রয়োজন।", SemanticIntent.FIRE_EMERGENCY to "আগুন লেগেছে। এলাকা খালি করে সাহায্য পাঠান।", SemanticIntent.RESCUE_TRAPPED to "মানুষ আটকে আছে। উদ্ধার প্রয়োজন।", SemanticIntent.WATER_REQUIRED to "নিরাপদ পানীয় জল প্রয়োজন।", SemanticIntent.EVACUATE to "অবিলম্বে এলাকা খালি করুন।", SemanticIntent.LOCATION_UPDATE to "অবস্থানের তথ্য পাওয়া গেছে।", SemanticIntent.SAFE_STATUS to "প্রেরਕ নিরাপদ আছেন।", SemanticIntent.FOOD_REQUIRED to "খাদ্য সহায়তা প্রয়োজন।",
+        ),
+        "pa" to messages(
+            SemanticIntent.GENERAL_ASSISTANCE to "ਮਦਦ ਦੀ ਲੋੜ ਹੈ।", SemanticIntent.MEDICAL_ASSISTANCE to "ਡਾਕਟਰੀ ਸਹਾਇਤਾ ਦੀ ਲੋੜ ਹੈ।",
+            SemanticIntent.FIRE_EMERGENCY to "ਅੱਗ ਲੱਗੀ ਹੈ। ਖੇਤਰ ਖਾਲੀ ਕਰੋ ਅਤੇ ਮਦਦ ਭੇਜੋ।", SemanticIntent.RESCUE_TRAPPED to "ਲੋਕ ਫਸੇ ਹੋਏ ਹਨ। ਬਚਾਅ ਕਾਰਜ ਜ਼ਰੂਰੀ ਹੈ।",
+            SemanticIntent.WATER_REQUIRED to "ਪੀਣ ਵਾਲਾ ਸੁਰੱਖਿਅਤ ਪਾਣੀ ਚਾਹੀਦਾ ਹੈ।", SemanticIntent.EVACUATE to "ਤੁਰੰਤ ਖੇਤਰ ਖਾਲੀ ਕਰੋ।",
+            SemanticIntent.LOCATION_UPDATE to "ਸਥਾਨ ਦੀ ਜਾਣਕਾਰੀ ਮਿਲੀ।", SemanticIntent.SAFE_STATUS to "ਭੇਜਣ ਵਾਲਾ ਸੁਰੱਖਿਅਤ ਹੈ।",
+            SemanticIntent.FOOD_REQUIRED to "ਭੋਜਨ ਸਹਾਇਤਾ ਦੀ ਲੋੜ ਹੈ।",
         ),
     )
 }
@@ -183,7 +191,12 @@ object SemanticEngine {
 /** Compact binary semantic core intended for LoRa/serial framing. */
 object SemanticCompactCodec {
     private const val MAGIC = 0x31
-    private val keyCodes = mapOf("people" to 1, "location" to 2, "severity" to 3)
+    private val keyCodes = mapOf(
+        "people" to 1, "location" to 2, "severity" to 3,
+        "phoneSession" to 4, "phoneAction" to 5, "phoneDuplex" to 6,
+        "latitude" to 7, "longitude" to 8, "accuracy" to 9, "locationAt" to 10,
+        "stctsProsody" to 11
+    )
     private val reverseKeyCodes = keyCodes.entries.associate { it.value to it.key }
 
     fun encode(payload: SemanticPayload): ByteArray {
@@ -195,10 +208,16 @@ object SemanticCompactCodec {
         val entities = payload.entities.entries.take(15)
         output.write(entities.size)
         entities.forEach { (key, value) ->
-            val encoded = value.toByteArray(Charsets.UTF_8).take(255).toByteArray()
-            output.write(keyCodes[key] ?: 255)
-            output.write(encoded.size)
-            output.write(encoded)
+            val code = keyCodes[key] ?: 255
+            val valEncoded = value.toByteArray(Charsets.UTF_8).take(255).toByteArray()
+            output.write(code)
+            if (code == 255) {
+                val keyEncoded = key.toByteArray(Charsets.UTF_8).take(255).toByteArray()
+                output.write(keyEncoded.size)
+                output.write(keyEncoded)
+            }
+            output.write(valEncoded.size)
+            output.write(valEncoded)
         }
         val body = output.toByteArray()
         val crc = crc16(body)
@@ -219,10 +238,19 @@ object SemanticCompactCodec {
         val entities = linkedMapOf<String, String>()
         repeat(count) {
             val keyCode = input.read()
+            val key = if (keyCode == 255) {
+                val keyLen = input.read().coerceAtLeast(0)
+                val keyBytes = ByteArray(keyLen)
+                val readKey = input.read(keyBytes)
+                require(readKey == keyLen) { "Truncated semantic entity key" }
+                keyBytes.toString(Charsets.UTF_8)
+            } else {
+                reverseKeyCodes[keyCode] ?: "unknown_$keyCode"
+            }
             val length = input.read().coerceAtLeast(0)
             val value = ByteArray(length)
             require(input.read(value) == length) { "Truncated semantic entity" }
-            reverseKeyCodes[keyCode]?.let { key -> entities[key] = value.toString(Charsets.UTF_8) }
+            entities[key] = value.toString(Charsets.UTF_8)
         }
         return SemanticPayload(intent = intent, confidence = confidence, entities = entities, safetyFlags = flags, compactBytes = bytes.size)
     }

@@ -10,7 +10,7 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 class OfflineSpeechRecognizerInstrumentedTest {
     @Test
-    fun sixLanguagePackIncludesTamilAndLoadsNativeModel() {
+    fun allSixLanguagesHaveAnOfflineRecognizerAndFallbackLoads() {
         val recognizer = OfflineSpeechRecognizer(ApplicationProvider.getApplicationContext())
         try {
             assertTrue(recognizer.supports("en"))

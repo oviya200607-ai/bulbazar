@@ -1,4 +1,4 @@
 <resources>
     <string name="app_name">iTantra</string>
+    <string name="wifi_direct_accessibility_description">Optional disaster-mode helper that opens the Android Wi-Fi Direct peer screen when an OEM blocks programmatic discovery. It does not accept invitations or read personal content.</string>
 </resources>
-

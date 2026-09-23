@@ -23,12 +23,23 @@ class IndicTransInt8Engine(context: Context) : Closeable {
     private val environment: OrtEnvironment by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         OrtEnvironment.getEnvironment()
     }
-    private var sourceTokenizer: HuggingFaceTokenizer? = null
-    private var targetTokenizer: HuggingFaceTokenizer? = null
-    private var encoder: OrtSession? = null
-    private var decoder: OrtSession? = null
-    private var decoderPast: OrtSession? = null
-    private var loadedDirection: Direction? = null
+    private class DirectionSession(
+        val sourceTokenizer: HuggingFaceTokenizer,
+        val targetTokenizer: HuggingFaceTokenizer,
+        val encoder: OrtSession,
+        val decoder: OrtSession,
+        val decoderPast: OrtSession,
+    ) : Closeable {
+        override fun close() {
+            runCatching { sourceTokenizer.close() }
+            runCatching { targetTokenizer.close() }
+            runCatching { encoder.close() }
+            runCatching { decoder.close() }
+            runCatching { decoderPast.close() }
+        }
+    }
+
+    private val loadedSessions = HashMap<Direction, DirectionSession>()
 
     /** Kept for the existing English-to-Indic pack checks. */
     val installed: Boolean get() = isPackInstalled(englishToIndicPack)
@@ -51,43 +62,48 @@ class IndicTransInt8Engine(context: Context) : Closeable {
     private fun translateDirection(text: String, source: String, target: String, direction: Direction): NeuralTranslation? {
         val pack = packFor(direction)
         if (!isPackInstalled(pack)) return null
-        ensureLoaded(direction, pack)
-        val started = System.currentTimeMillis()
-        val src = requireNotNull(sourceTokenizer)
-        val tgt = requireNotNull(targetTokenizer)
-        val sourceTag = src.encode(requireNotNull(LANGUAGE_TAGS[source]), false, false).ids.first()
-        val targetTag = src.encode(requireNotNull(LANGUAGE_TAGS[target]), false, false).ids.first()
-        val normalized = if (source == "en") normalizeSpacing(text) else IndicScriptTransliterator.toDevanagari(text, source)
-        val body = src.encode(if (normalized.startsWith(' ')) normalized else " $normalized")
-        val ids = longArrayOf(sourceTag, targetTag, *body.ids)
-            .map { if (it < direction.sourceDictionarySize) it else UNK_ID }
-            .toLongArray()
-        val mask = longArrayOf(1, 1, *body.attentionMask).copyOf(ids.size)
+        return try {
+            val session = ensureLoaded(direction, pack)
+            val started = System.currentTimeMillis()
+            val src = session.sourceTokenizer
+            val tgt = session.targetTokenizer
+            val sourceTag = src.encode(requireNotNull(LANGUAGE_TAGS[source]), false, false).ids.first()
+            val targetTag = src.encode(requireNotNull(LANGUAGE_TAGS[target]), false, false).ids.first()
+            val normalized = if (source == "en") normalizeSpacing(text) else IndicScriptTransliterator.toDevanagari(text, source)
+            val body = src.encode(if (normalized.startsWith(' ')) normalized else " $normalized")
+            val ids = longArrayOf(sourceTag, targetTag, *body.ids)
+                .map { if (it < direction.sourceDictionarySize) it else UNK_ID }
+                .toLongArray()
+            val mask = longArrayOf(1, 1, *body.attentionMask).copyOf(ids.size)
 
-        longTensor(ids).use { inputIds ->
-            longTensor(mask).use { attention ->
-                requireNotNull(encoder).run(mapOf("input_ids" to inputIds, "attention_mask" to attention)).use { encoded ->
-                    val hidden = encoded.get(0) as OnnxTensor
-                    val outputIds = decode(hidden, attention)
-                    val safe = outputIds.map { if (it < direction.targetDictionarySize) it else UNK_ID }.toLongArray()
-                    val devanagari = tgt.decode(safe, true).trim()
-                    return NeuralTranslation(
-                        text = if (target == "en") normalizeSpacing(devanagari) else IndicScriptTransliterator.fromDevanagari(devanagari, target),
-                        latencyMs = (System.currentTimeMillis() - started).coerceAtLeast(1),
-                    )
+            longTensor(ids).use { inputIds ->
+                longTensor(mask).use { attention ->
+                    session.encoder.run(mapOf("input_ids" to inputIds, "attention_mask" to attention)).use { encoded ->
+                        val hidden = encoded.get(0) as OnnxTensor
+                        val outputIds = decode(session, hidden, attention)
+                        val safe = outputIds.map { if (it < direction.targetDictionarySize) it else UNK_ID }.toLongArray()
+                        val devanagari = tgt.decode(safe, true).trim()
+                        NeuralTranslation(
+                            text = if (target == "en") normalizeSpacing(devanagari) else IndicScriptTransliterator.fromDevanagari(devanagari, target),
+                            latencyMs = (System.currentTimeMillis() - started).coerceAtLeast(1),
+                        )
+                    }
                 }
             }
+        } catch (error: Throwable) {
+            android.util.Log.w("ITantraNeural", "Neural translation failed: ${error.message}")
+            null
         }
     }
 
-    private fun decode(hidden: OnnxTensor, attention: OnnxTensor): List<Long> {
+    private fun decode(session: DirectionSession, hidden: OnnxTensor, attention: OnnxTensor): List<Long> {
         val output = mutableListOf(DECODER_START_ID)
         var previous: OrtSession.Result? = null
         try {
             repeat(MAX_NEW_TOKENS) { step ->
                 longTensor(longArrayOf(output.last())).use { decoderInput ->
                     val result = if (step == 0) {
-                        requireNotNull(decoder).run(mapOf(
+                        session.decoder.run(mapOf(
                             "input_ids" to decoderInput,
                             "encoder_hidden_states" to hidden,
                             "encoder_attention_mask" to attention,
@@ -105,7 +121,7 @@ class IndicTransInt8Engine(context: Context) : Closeable {
                             feed["past_key_values.$layer.encoder.key"] = old.get(offset + 2) as OnnxTensor
                             feed["past_key_values.$layer.encoder.value"] = old.get(offset + 3) as OnnxTensor
                         }
-                        requireNotNull(decoderPast).run(feed)
+                        session.decoderPast.run(feed)
                     }
                     val logits = result.get(0) as OnnxTensor
                     val shape = (logits.info as TensorInfo).shape
@@ -134,37 +150,29 @@ class IndicTransInt8Engine(context: Context) : Closeable {
     private fun longTensor(values: LongArray): OnnxTensor =
         OnnxTensor.createTensor(environment, LongBuffer.wrap(values), longArrayOf(1, values.size.toLong()))
 
-    private fun ensureLoaded(direction: Direction, pack: File) {
-        if (encoder != null && loadedDirection == direction) return
-        closeLoadedModel()
+    private fun ensureLoaded(direction: Direction, pack: File): DirectionSession {
+        loadedSessions[direction]?.let { return it }
         require(isPackInstalled(pack)) { "IndicTrans2 INT8 ${direction.packName} model pack is incomplete" }
-        sourceTokenizer = HuggingFaceTokenizer.newInstance(File(pack, "tokenizer_src.json").toPath())
-        targetTokenizer = HuggingFaceTokenizer.newInstance(File(pack, "tokenizer_tgt.json").toPath())
+        val src = HuggingFaceTokenizer.newInstance(File(pack, "tokenizer_src.json").toPath())
+        val tgt = HuggingFaceTokenizer.newInstance(File(pack, "tokenizer_tgt.json").toPath())
         val options = OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(min(4, Runtime.getRuntime().availableProcessors().coerceAtLeast(1)))
             setInterOpNumThreads(1)
             setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
         }
-        encoder = environment.createSession(File(pack, "encoder_model.onnx").absolutePath, options)
-        decoder = environment.createSession(File(pack, "decoder_model.onnx").absolutePath, options)
-        decoderPast = environment.createSession(File(pack, "decoder_with_past_model.onnx").absolutePath, options)
+        val enc = environment.createSession(File(pack, "encoder_model.onnx").absolutePath, options)
+        val dec = environment.createSession(File(pack, "decoder_model.onnx").absolutePath, options)
+        val decPast = environment.createSession(File(pack, "decoder_with_past_model.onnx").absolutePath, options)
         options.close()
-        loadedDirection = direction
-    }
-
-    private fun closeLoadedModel() {
-        runCatching { sourceTokenizer?.close() }
-        runCatching { targetTokenizer?.close() }
-        runCatching { encoder?.close() }
-        runCatching { decoder?.close() }
-        runCatching { decoderPast?.close() }
-        sourceTokenizer = null; targetTokenizer = null; encoder = null; decoder = null; decoderPast = null
-        loadedDirection = null
+        val session = DirectionSession(src, tgt, enc, dec, decPast)
+        loadedSessions[direction] = session
+        return session
     }
 
     @Synchronized
     override fun close() {
-        closeLoadedModel()
+        loadedSessions.values.forEach { it.close() }
+        loadedSessions.clear()
     }
 
     private fun isPackInstalled(pack: File): Boolean = REQUIRED_FILES.all { File(pack, it).isFile }
@@ -190,7 +198,8 @@ class IndicTransInt8Engine(context: Context) : Closeable {
         )
         val LANGUAGE_TAGS = mapOf(
             "en" to "eng_Latn", "hi" to "hin_Deva", "kn" to "kan_Knda", "ml" to "mal_Mlym",
-            "ta" to "tam_Taml", "te" to "tel_Telu",
+            "ta" to "tam_Taml", "te" to "tel_Telu", "bn" to "ben_Beng", "gu" to "guj_Gujr",
+            "mr" to "mar_Deva", "pa" to "pan_Guru", "or" to "ory_Orya",
         )
     }
 
@@ -205,7 +214,11 @@ class IndicTransInt8Engine(context: Context) : Closeable {
 }
 
 internal object IndicScriptTransliterator {
-    private val starts = mapOf("hi" to 0x0900, "mr" to 0x0900, "bn" to 0x0980, "gu" to 0x0a80, "or" to 0x0b00, "ta" to 0x0b80, "te" to 0x0c00, "kn" to 0x0c80, "ml" to 0x0d00)
+    private val starts = mapOf(
+        "hi" to 0x0900, "mr" to 0x0900, "bn" to 0x0980, "pa" to 0x0a00,
+        "gu" to 0x0a80, "or" to 0x0b00, "ta" to 0x0b80, "te" to 0x0c00,
+        "kn" to 0x0c80, "ml" to 0x0d00
+    )
 
     fun fromDevanagari(text: String, target: String): String {
         val targetStart = starts[target] ?: return text

@@ -6,6 +6,8 @@ import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioTrack
+import android.media.PlaybackParams
+import android.os.Build
 import com.reecedunn.espeak.SpeechSynthesis
 import java.io.File
 import java.util.concurrent.Executors
@@ -20,6 +22,8 @@ data class OfflineTtsState(
     val synthesisMs: Long = 0,
     val audioMs: Long = 0,
     val realTimeFactor: Float = 0f,
+    val playbackComplete: Boolean = false,
+    val messageId: String? = null,
 )
 
 internal const val ESPEAK_DATA_VERSION = "1.52.0"
@@ -45,6 +49,8 @@ class OfflineSpeechPlayer(
     private var synthesisStartedAt = 0L
     private var generatedBytes = 0L
     private var activeEmergency = false
+    private var activePlaybackSpeed = 1.0f
+    private var activeMessageId: String? = null
     private var previousAlarmVolume: Int? = null
     private var focusRequest: AudioFocusRequest? = null
 
@@ -58,22 +64,49 @@ class OfflineSpeechPlayer(
                 val missing = REQUIRED_LANGUAGES.filterNot { requested -> available.any { it == requested || it.startsWith("$requested-") } }
                 if (missing.isNotEmpty()) error("Voice data missing: ${missing.joinToString()}")
                 engine = loaded
-                onState(OfflineTtsState(true, "Six offline voices ready · neural packs preferred"))
+                onState(OfflineTtsState(true, "Eleven offline voices ready · neural packs preferred"))
             } catch (error: Throwable) {
                 onState(OfflineTtsState(false, "Offline TTS failed: ${error.message ?: error.javaClass.simpleName}"))
             }
         }
     }
 
-    fun speak(text: String, languageCode: String, emergency: Boolean) {
+    fun prewarm(languageCode: String) {
+        if (!shuttingDown) worker.execute { runCatching { neuralVoice.prewarm(normalizeLanguage(languageCode)) } }
+    }
+
+    fun speak(text: String, languageCode: String, emergency: Boolean, stctsProsody: String? = null, messageId: String? = null, playbackSpeed: Float = 1.0f) {
         val clean = text.trim()
         if (clean.isBlank() || shuttingDown) return
         val requestId = requestSequence.incrementAndGet()
         if (emergency) interruptCurrentSpeech()
+        val speed = if (playbackSpeed in 0.5f..2.5f) playbackSpeed else 1.0f
+        activePlaybackSpeed = speed
         worker.execute {
+            activeMessageId = messageId
             val normalizedLanguage = normalizeLanguage(languageCode)
+            val reconstruction = if (normalizedLanguage == "en" && stctsProsody != null) runCatching {
+                org.itantra.stcts.SparseProsody.decode(java.util.Base64.getDecoder().decode(stctsProsody))
+            }.getOrNull() else null
+            if (reconstruction != null && engine != null) {
+                activeRequest = requestId
+                activeLanguage = "en"; activeEmergency = emergency; generatedBytes = 0
+                synthesisStartedAt = System.currentTimeMillis()
+                try {
+                    val local = requireNotNull(engine)
+                    local.setFemaleLanguage("en"); local.setRate(158); local.setPitch(50); local.setVolume(100)
+                    prepareAudio(local.sampleRate, emergency, speed)
+                    onState(OfflineTtsState(true, "STCTS English · reconstructing sparse pitch and energy", "en"))
+                    check(local.synthesizeSsml(org.itantra.stcts.SparseProsody.ssml(clean, reconstruction)))
+                    android.util.Log.i("ITantraSTCTS", "prosody_reconstruction_complete sourceAudioMs=${reconstruction.durationMs} keyframes=${reconstruction.pitch.size}")
+                } catch (error: Exception) {
+                    releaseAudio()
+                    speakWithEspeak(clean, "en", emergency, speed)
+                }
+                return@execute
+            }
             if (neuralVoice.isInstalled(normalizedLanguage)) {
-                speakWithNeuralVoice(clean, normalizedLanguage, emergency)
+                speakWithNeuralVoice(clean, normalizedLanguage, emergency, speed)
                 return@execute
             }
             val synthesizer = engine
@@ -88,10 +121,11 @@ class OfflineSpeechPlayer(
             synthesisStartedAt = System.currentTimeMillis()
             try {
                 if (!synthesizer.setFemaleLanguage(activeLanguage) && !synthesizer.setLanguage(activeLanguage)) error("No bundled $activeLanguage voice")
-                synthesizer.setRate(if (emergency) 150 else 158)
+                val baseRate = if (emergency) 150 else 158
+                synthesizer.setRate((baseRate * speed.coerceIn(0.6f, 2.0f)).toInt().coerceIn(80, 450))
                 synthesizer.setVolume(100)
                 synthesizer.setPitch(if (emergency) 52 else 56)
-                prepareAudio(synthesizer.sampleRate, emergency)
+                prepareAudio(synthesizer.sampleRate, emergency, speed)
                 onState(OfflineTtsState(true, "Speaking locally with bundled ${languageName(activeLanguage)} voice", activeLanguage))
                 if (!synthesizer.synthesize(clean)) error("Synthesis rejected")
             } catch (error: Throwable) {
@@ -101,41 +135,55 @@ class OfflineSpeechPlayer(
         }
     }
 
-    private fun speakWithNeuralVoice(text: String, languageCode: String, emergency: Boolean) {
+    private fun speakWithNeuralVoice(text: String, languageCode: String, emergency: Boolean, playbackSpeed: Float = 1.0f) {
         activeLanguage = languageCode
         activeEmergency = emergency
         synthesisStartedAt = System.currentTimeMillis()
         try {
             onState(OfflineTtsState(true, "Generating clear neural ${languageName(languageCode)} voice", languageCode))
-            val result = neuralVoice.generate(text, languageCode, if (emergency) 1.08f else 1f)
+            val baseSpeed = if (emergency) 1.08f else 1.0f
+            val neuralSpeed = (baseSpeed * (if (playbackSpeed in 0.75f..1.35f) playbackSpeed else 1.0f)).coerceIn(0.75f, 1.35f)
+            val result = neuralVoice.generate(text, languageCode, neuralSpeed)
                 ?: error("Neural voice pack disappeared")
             val synthesisMs = (System.currentTimeMillis() - synthesisStartedAt).coerceAtLeast(1)
             val pcm = floatsToPcm16(result.samples)
             generatedBytes = pcm.size.toLong()
-            prepareAudio(result.sampleRate, emergency)
+            prepareAudio(result.sampleRate, emergency, playbackSpeed)
             activeTrack?.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
             val audioMs = ((result.samples.size * 1000L) / result.sampleRate).coerceAtLeast(1)
             drainQueuedAudio(result.sampleRate)
             releaseAudio()
-            onState(OfflineTtsState(true, "${result.voiceName} playback complete", languageCode, synthesisMs, audioMs, synthesisMs.toFloat() / audioMs))
+            onState(
+                OfflineTtsState(
+                    true,
+                    "${result.voiceName} playback complete",
+                    languageCode,
+                    synthesisMs,
+                    audioMs,
+                    synthesisMs.toFloat() / audioMs,
+                    playbackComplete = true,
+                    messageId = activeMessageId,
+                )
+            )
         } catch (error: Throwable) {
             releaseAudio()
             onState(OfflineTtsState(true, "Neural voice unavailable; using compact fallback", languageCode))
-            speakWithEspeak(text, languageCode, emergency)
+            speakWithEspeak(text, languageCode, emergency, playbackSpeed)
         }
     }
 
-    private fun speakWithEspeak(text: String, languageCode: String, emergency: Boolean) {
+    private fun speakWithEspeak(text: String, languageCode: String, emergency: Boolean, playbackSpeed: Float = 1.0f) {
         val synthesizer = engine ?: return
         activeLanguage = languageCode
         activeEmergency = emergency
         generatedBytes = 0
         synthesisStartedAt = System.currentTimeMillis()
         if (!synthesizer.setFemaleLanguage(activeLanguage) && !synthesizer.setLanguage(activeLanguage)) return
-        synthesizer.setRate(if (emergency) 150 else 158)
+        val baseRate = if (emergency) 150 else 158
+        synthesizer.setRate((baseRate * playbackSpeed.coerceIn(0.6f, 2.0f)).toInt().coerceIn(80, 450))
         synthesizer.setVolume(100)
         synthesizer.setPitch(if (emergency) 52 else 56)
-        prepareAudio(synthesizer.sampleRate, emergency)
+        prepareAudio(synthesizer.sampleRate, emergency, playbackSpeed)
         synthesizer.synthesize(text)
     }
 
@@ -160,6 +208,7 @@ class OfflineSpeechPlayer(
         val sampleRate = engine?.sampleRate ?: 22_050
         val audioMs = ((generatedBytes * 1000L) / (sampleRate * 2L)).coerceAtLeast(1)
         val rtf = synthesisMs.toFloat() / audioMs
+        BenchmarkTrace.record("tts-including-streamed-playback", audioMs, synthesisMs)
         val language = activeLanguage
         drainQueuedAudio(sampleRate)
         releaseAudio()
@@ -171,13 +220,17 @@ class OfflineSpeechPlayer(
                 synthesisMs = synthesisMs,
                 audioMs = audioMs,
                 realTimeFactor = rtf,
+                playbackComplete = true,
+                messageId = activeMessageId,
             )
         )
     }
 
-    private fun prepareAudio(sampleRate: Int, emergency: Boolean) {
+    private fun prepareAudio(sampleRate: Int, emergency: Boolean, speed: Float = 1.0f) {
         releaseAudio()
-        val usage = if (emergency) AudioAttributes.USAGE_ALARM else AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY
+        val usage = if (emergency) AudioAttributes.USAGE_ALARM
+            else if (audioManager.mode == AudioManager.MODE_IN_COMMUNICATION) AudioAttributes.USAGE_VOICE_COMMUNICATION
+            else AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY
         val attributes = AudioAttributes.Builder()
             .setUsage(usage)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
@@ -198,6 +251,11 @@ class OfflineSpeechPlayer(
         requestFocus(attributes, emergency)
         if (emergency) maximizeAlarmVolume()
         activeTrack = track
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && speed > 0f) {
+            runCatching {
+                track.playbackParams = PlaybackParams().setSpeed(speed.coerceIn(0.5f, 2.5f))
+            }
+        }
         track.play()
     }
 
@@ -288,10 +346,12 @@ class OfflineSpeechPlayer(
     private fun languageName(code: String) = LANGUAGE_NAMES[code] ?: code.uppercase()
 
     private companion object {
-        val REQUIRED_LANGUAGES = setOf("en", "hi", "kn", "ml", "ta", "te")
+        val REQUIRED_LANGUAGES = setOf("en", "hi", "kn", "ml", "ta", "te", "bn", "mr", "gu", "pa", "or")
         val LANGUAGE_NAMES = mapOf(
             "en" to "English", "hi" to "Hindi", "kn" to "Kannada",
             "ml" to "Malayalam", "ta" to "Tamil", "te" to "Telugu",
+            "bn" to "Bengali", "mr" to "Marathi", "gu" to "Gujarati",
+            "pa" to "Punjabi", "or" to "Odia",
         )
     }
 }

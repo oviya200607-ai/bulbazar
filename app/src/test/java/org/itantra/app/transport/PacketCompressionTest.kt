@@ -6,6 +6,19 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PacketCompressionTest {
+    @Test fun shortRepetitiveTranscriptIsCompressedWithoutChangingMeaning() {
+        val text = "Do not move. ".repeat(12) + "Asha 12.5 தமிழ் हिन्दी"
+        val encoded = PacketCompression.encode(text)
+        assertTrue(encoded.toByteArray().size < text.toByteArray().size)
+        assertEquals(text, PacketCompression.decode(encoded))
+    }
+
+    @Test fun damagedAndOversizedPacketsAreRejected() {
+        val encoded = PacketCompression.encode("Help near the school. ".repeat(20))
+        assertTrue(runCatching { PacketCompression.decode(encoded.dropLast(4)) }.isFailure)
+        assertTrue(runCatching { PacketCompression.encode("a".repeat(65537)) }.isFailure)
+    }
+
     @Test fun shortPacketsAvoidCompressionOverhead() {
         val packet = "{\"text\":\"send help now\",\"src\":\"en\",\"dst\":\"ta\"}"
         assertEquals(packet, PacketCompression.encode(packet))

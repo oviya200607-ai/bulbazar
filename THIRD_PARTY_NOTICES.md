@@ -1,13 +1,25 @@
 # Third-party offline language components
 
+- **Brotli** — MIT License, official native encoder/decoder used by the STCTS
+  content path. Submodule revision 4508218e7fef90fa4273286f7a415065946f2c43;
+  license retained at third_party/brotli/LICENSE. https://github.com/google/brotli
+- **STCTS research** — studied from the user-supplied archive. No Python source
+  or model weights copied. Sparse prosody algorithms independently adapted,
+  with corrected signed packing; this is not official/full STCTS.
+- **JFK recorded benchmark fixture** — the existing whisper.cpp samples/jfk.wav
+  is reused unchanged in Android test assets only; no new model dependency.
+
 iTantra uses the following open-source components for its fully offline ASR baseline:
 
-- **Vosk API / Vosk Android 0.3.75** — Apache License 2.0 — https://github.com/alphacep/vosk-api
-- **Vosk small Hindi model 0.22** — Apache License 2.0 — https://alphacephei.com/vosk/models
-- **Vosk small Indian-English model 0.4** — Apache License 2.0 — https://alphacephei.com/vosk/models
 - **Java Native Access 5.18.1** — Apache License 2.0 / LGPL 2.1 dual license — https://github.com/java-native-access/jna
 - **sherpa-onnx 1.13.6** — Apache License 2.0 — https://github.com/k2-fsa/sherpa-onnx
-- **Whisper Tiny multilingual model (int8 ONNX export)** — Whisper model/code under the MIT License; ONNX export distributed by sherpa-onnx — https://github.com/openai/whisper
+- **Whisper Small multilingual model (INT8 ONNX export)** — Whisper model/code under the MIT License; ONNX export distributed by sherpa-onnx — https://github.com/openai/whisper
+- **whisper.cpp** — MIT License; native CPU inference for the English premium pack — https://github.com/ggml-org/whisper.cpp
+- **Whisper Large-v3-Turbo Q5_0 model** — MIT License; quantized GGML model distributed by whisper.cpp — https://huggingface.co/ggerganov/whisper.cpp
+- **AI4Bharat IndicConformer 600M multilingual model** — MIT License; premium Hindi, Kannada, Malayalam, Tamil and Telugu ASR — https://huggingface.co/ai4bharat/indic-conformer-600m-multilingual
+- **IndicConformer INT8 ONNX export by yashwork-byte** — MIT License; quantized encoder and CTC head derived from AI4Bharat — https://huggingface.co/yashwork-byte/indic-conformer-600m-int8-onnx
+- **Vernacula IndicConformer ONNX frontend by Christopher Thompson** — MIT License; `nemo128.onnx` audio preprocessor — https://huggingface.co/christopherthompson81/indicconformer-600m-onnx
+- **sherpa-onnx Zipformer Chinese/English 3M keyword spotter (2025-12-20, chunk-16 graph)** — Apache License 2.0; offline “Hey iTantra” wake phrase — https://github.com/k2-fsa/sherpa-onnx
 - **eSpeak NG 1.52.0 synthesizer and language data** — GNU General Public License v3.0 or later — https://github.com/espeak-ng/espeak-ng/tree/1.52.0
 - **eSpeak NG Android JNI binding interface** — Apache License 2.0 — https://github.com/espeak-ng/espeak-ng/tree/1.52.0/android
 - **AI4Bharat IndicTrans2 distilled 200M translation models** — MIT License — https://github.com/AI4Bharat/IndicTrans2
