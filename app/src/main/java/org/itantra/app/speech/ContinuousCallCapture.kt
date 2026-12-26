@@ -94,7 +94,7 @@ internal class ContinuousCallCapture(
         }
     }
 
-    private fun newTracker() = SpeechEndpointTracker(true, endSilenceMs = 380, maxCaptureMs = 3_800)
+    private fun newTracker() = SpeechEndpointTracker(true, endSilenceMs = 650, maxCaptureMs = 7_500)
     private fun abort(message: String) {
         if (running.compareAndSet(true, false)) {
             runCatching { recorder?.stop() }

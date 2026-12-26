@@ -34,6 +34,8 @@ object SnetraPacketCodec {
     const val TYPE_DIRECTORY: Byte = 7
     const val TYPE_PROBE: Byte = 8
     const val TYPE_PROBE_REPLY: Byte = 9
+    const val TYPE_IMAGE_CHUNK: Byte = 10
+    const val TYPE_IMAGE_ACK: Byte = 11
 
     private val LANGUAGE_MAP = mapOf(
         "en" to 1.toByte(), "hi" to 2.toByte(), "ta" to 3.toByte(), "te" to 4.toByte(),
@@ -350,6 +352,45 @@ object SnetraPacketCodec {
     fun encodeProbeReplyToString(id: String, sentAtMs: Long = System.currentTimeMillis()): String =
         toPrefixString(encodeProbeReply(id, sentAtMs))
 
+    fun encodeImageChunk(chunk: org.itantra.app.transport.ImageChunkPacket): ByteArray {
+        val buffer = ByteArrayOutputStream()
+        DataOutputStream(buffer).use { out ->
+            out.write(MAGIC)
+            out.writeByte(VERSION.toInt())
+            out.writeByte(TYPE_IMAGE_CHUNK.toInt())
+            writeId(out, chunk.transferId)
+            out.writeShort(chunk.chunkIndex)
+            out.writeShort(chunk.totalChunks)
+            out.writeInt(chunk.imageSize.toInt())
+            out.writeLong(chunk.checksum)
+            writeCompactString(out, chunk.senderId)
+            writeCompactString(out, chunk.recipientId ?: "")
+            out.writeShort(chunk.payload.size)
+            out.write(chunk.payload)
+        }
+        return buffer.toByteArray()
+    }
+
+    fun encodeImageChunkToString(chunk: org.itantra.app.transport.ImageChunkPacket): String =
+        toPrefixString(encodeImageChunk(chunk))
+
+    fun encodeImageAck(transferId: String, chunkIndex: Int, senderId: String, recipientId: String?): ByteArray {
+        val buffer = ByteArrayOutputStream()
+        DataOutputStream(buffer).use { out ->
+            out.write(MAGIC)
+            out.writeByte(VERSION.toInt())
+            out.writeByte(TYPE_IMAGE_ACK.toInt())
+            writeId(out, transferId)
+            out.writeShort(chunkIndex)
+            writeCompactString(out, senderId)
+            writeCompactString(out, recipientId ?: "")
+        }
+        return buffer.toByteArray()
+    }
+
+    fun encodeImageAckToString(transferId: String, chunkIndex: Int, senderId: String, recipientId: String?): String =
+        toPrefixString(encodeImageAck(transferId, chunkIndex, senderId, recipientId))
+
     // ------------------- DECODING -------------------
 
     fun decodeFrame(raw: String): WireFrame? = runCatching {
@@ -372,8 +413,50 @@ object SnetraPacketCodec {
             TYPE_SPEECH_DONE -> WireFrame.SpeechCompletion(readId(input))
             TYPE_PROBE -> WireFrame.Probe(readId(input), input.readLong())
             TYPE_PROBE_REPLY -> WireFrame.ProbeReply(readId(input), input.readLong())
+            TYPE_IMAGE_CHUNK -> decodeImageChunk(input)
+            TYPE_IMAGE_ACK -> decodeImageAck(input)
             else -> error("Unsupported S-NeTRA packet type: $type")
         }
+    }
+
+    private fun decodeImageChunk(input: DataInputStream): WireFrame.ImageChunk {
+        val transferId = readId(input)
+        val chunkIndex = input.readShort().toInt() and 0xFFFF
+        val totalChunks = input.readShort().toInt() and 0xFFFF
+        val imageSize = input.readInt().toLong()
+        val checksum = input.readLong()
+        val senderId = readCompactString(input)
+        val recipientId = readCompactString(input).takeIf { it.isNotBlank() }
+        val payloadLen = input.readShort().toInt() and 0xFFFF
+        val payload = ByteArray(payloadLen)
+        input.readFully(payload)
+        return WireFrame.ImageChunk(
+            org.itantra.app.transport.ImageChunkPacket(
+                transferId = transferId,
+                chunkIndex = chunkIndex,
+                totalChunks = totalChunks,
+                imageSize = imageSize,
+                checksum = checksum,
+                senderId = senderId,
+                recipientId = recipientId,
+                payload = payload,
+            )
+        )
+    }
+
+    private fun decodeImageAck(input: DataInputStream): WireFrame.ImageAck {
+        val transferId = readId(input)
+        val chunkIndex = input.readShort().toInt() and 0xFFFF
+        val senderId = readCompactString(input)
+        val recipientId = readCompactString(input).takeIf { it.isNotBlank() }
+        return WireFrame.ImageAck(
+            org.itantra.app.transport.ImageAckPacket(
+                transferId = transferId,
+                chunkIndex = chunkIndex,
+                senderId = senderId,
+                recipientId = recipientId,
+            )
+        )
     }
 
     private fun decodeMessage(input: DataInputStream, totalBytes: Int): WireFrame.Message {
@@ -405,16 +488,21 @@ object SnetraPacketCodec {
                 val compressed = ByteArray(compressedLength)
                 input.readFully(compressed)
                 if (BrotliNative.available) {
-                    BrotliNative.decompress(compressed, originalTextLength).toString(Charsets.UTF_8)
+                    val decompressed = runCatching { BrotliNative.decompress(compressed, originalTextLength) }.getOrNull()
+                    if (decompressed != null) {
+                        String(decompressed, Charsets.UTF_8)
+                    } else {
+                        "[Compressed text error]"
+                    }
                 } else {
-                    String(compressed, Charsets.UTF_8)
+                    "[Brotli unavailable]"
                 }
             }
             2 -> {
                 val compressedLength = input.readUnsignedShort()
                 val compressed = ByteArray(compressedLength)
                 input.readFully(compressed)
-                inflate(compressed, originalTextLength).toString(Charsets.UTF_8)
+                runCatching { String(inflate(compressed, originalTextLength), Charsets.UTF_8) }.getOrDefault("[Inflate error]")
             }
             else -> {
                 val textBytes = ByteArray(originalTextLength)

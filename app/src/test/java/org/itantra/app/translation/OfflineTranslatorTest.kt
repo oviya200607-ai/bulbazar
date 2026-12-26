@@ -121,4 +121,40 @@ class OfflineTranslatorTest {
         assertEquals(TranslationMethod.PHRASEBOOK, teluguNeedWater.method)
         assertEquals("I need water.", teluguNeedWater.text)
     }
+
+    @Test
+    fun allRequiredLanguagePairsAndSameLanguageWorkDeterministically() {
+        // 1. Tamil -> Hindi
+        val taToHi = OfflineTranslator.translate("எனக்கு தண்ணீர் தேவை.", "ta", "hi", null)
+        assertEquals("मुझे पानी चाहिए।", taToHi.text)
+
+        // 2. Hindi -> English
+        val hiToEn = OfflineTranslator.translate("मुझे मदद चाहिए।", "hi", "en", null)
+        assertEquals("I need help.", hiToEn.text)
+
+        // 3. English -> Tamil
+        val enToTa = OfflineTranslator.translate("I need help.", "en", "ta", null)
+        assertEquals("எனக்கு உதவி தேவை.", enToTa.text)
+
+        // 4. Tamil -> Tamil (no unnecessary translation)
+        val taOriginal = "எனக்கு உதவி தேவை."
+        val taToTa = OfflineTranslator.translate(taOriginal, "ta", "ta", null)
+        assertEquals(TranslationMethod.NONE, taToTa.method)
+        assertEquals(taOriginal, taToTa.text)
+
+        // 5. English -> Hindi
+        val enToHi = OfflineTranslator.translate("I need help.", "en", "hi", null)
+        assertEquals("मुझे मदद चाहिए।", enToHi.text)
+
+        // 6. Hindi -> Tamil
+        val hiToTa = OfflineTranslator.translate("मुझे पानी चाहिए।", "hi", "ta", null)
+        assertEquals("எனக்கு தண்ணீர் தேவை.", hiToTa.text)
+
+        // 7. SOS semantic message adapts to Tamil, Hindi, and English
+        val sos = SemanticEngine.analyze("People trapped under collapsed roof", MessagePriority.EMERGENCY)
+        val sosTa = OfflineTranslator.translate("People trapped", "en", "ta", sos, allowSemanticSafety = true)
+        val sosHi = OfflineTranslator.translate("People trapped", "en", "hi", sos, allowSemanticSafety = true)
+        assertTrue(sosTa.text.contains("சிக்கியுள்ளனர்"))
+        assertTrue(sosHi.text.contains("फँसे"))
+    }
 }

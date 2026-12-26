@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$DeviceSerial = "",
     [string]$AdbPath = "adb",
     [string]$PackageName = "org.itantra.app",
@@ -144,8 +144,11 @@ $manifests = @{
 }
 
 $indicVoices = [ordered]@{
+    bn = @{ Name = "AI4Bharat Rasa · Bengali"; SpeakerId = 2 }
     kn = @{ Name = "AI4Bharat Rasa · Kannada"; SpeakerId = 8 }
     ml = @{ Name = "AI4Bharat Rasa · Malayalam"; SpeakerId = 11 }
+    mr = @{ Name = "AI4Bharat Rasa · Marathi"; SpeakerId = 12 }
+    pa = @{ Name = "AI4Bharat Rasa · Punjabi"; SpeakerId = 15 }
     ta = @{ Name = "AI4Bharat Rasa · Tamil"; SpeakerId = 18 }
     te = @{ Name = "AI4Bharat Rasa · Telugu"; SpeakerId = 19 }
 }
@@ -172,7 +175,7 @@ foreach ($entry in $indicVoices.GetEnumerator()) {
 }
 
 $manifestFiles = @{}
-foreach ($language in @("en", "hi", "kn", "ml", "ta", "te")) {
+foreach ($language in @("en", "hi", "bn", "kn", "ml", "mr", "pa", "ta", "te")) {
     $manifestFile = Join-Path $manifestRoot "$language-pack.json"
     $manifestJson = $manifests[$language] | ConvertTo-Json -Depth 6
     [System.IO.File]::WriteAllText($manifestFile, $manifestJson, [System.Text.UTF8Encoding]::new($false))
@@ -202,8 +205,11 @@ $remoteRoot = "/sdcard/Android/data/$PackageName/files/speech-model-packs"
 $remoteDirectories = @(
     "$remoteRoot/en/tts",
     "$remoteRoot/hi/tts",
+    "$remoteRoot/bn/tts",
     "$remoteRoot/kn/tts",
     "$remoteRoot/ml/tts",
+    "$remoteRoot/mr/tts",
+    "$remoteRoot/pa/tts",
     "$remoteRoot/ta/tts",
     "$remoteRoot/te/tts",
     "$remoteRoot/shared/vits-rasa-13"
@@ -220,11 +226,11 @@ Install-VerifiedAsset -LocalPath $cached["hi_tokens.txt"] -RemotePath "$remoteRo
 Install-VerifiedAsset -LocalPath $cached["vits-rasa-13.onnx"] -RemotePath "$remoteRoot/shared/vits-rasa-13/model.onnx" -Sha256 $assets[4].Sha256
 Install-VerifiedAsset -LocalPath $cached["rasa_tokens.txt"] -RemotePath "$remoteRoot/shared/vits-rasa-13/tokens.txt" -Sha256 $assets[5].Sha256
 
-foreach ($language in @("en", "hi", "kn", "ml", "ta", "te")) {
+foreach ($language in @("en", "hi", "bn", "kn", "ml", "mr", "pa", "ta", "te")) {
     $incoming = "$remoteRoot/$language/tts/pack.json.incoming"
     Invoke-Adb -AdbArguments @("push", $manifestFiles[$language], $incoming) | Write-Host
     Invoke-Adb -AdbArguments @("shell", "mv", $incoming, "$remoteRoot/$language/tts/pack.json") | Out-Null
 }
 
-Write-Host "Installed and verified six fully offline neural voices on $DeviceSerial."
-Write-Host "English and Hindi use separate Piper models; the four South Indian voices share one Rasa model."
+Write-Host "Installed and verified nine fully offline neural voices on $DeviceSerial."
+Write-Host "English and Hindi use separate Piper models; Bengali, Kannada, Malayalam, Marathi, Punjabi, Tamil and Telugu share the Rasa model."

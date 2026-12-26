@@ -1,4 +1,4 @@
-package org.itantra.app.transport
+﻿package org.itantra.app.transport
 
 import android.Manifest
 import android.annotation.SuppressLint
@@ -9,6 +9,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.location.LocationManager
 import android.net.MacAddress
+import android.net.NetworkInfo
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
 import android.net.wifi.p2p.WifiP2pInfo
@@ -16,7 +17,9 @@ import android.net.wifi.p2p.WifiP2pManager
 import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceInfo
 import android.net.wifi.p2p.nsd.WifiP2pDnsSdServiceRequest
 import android.net.wifi.WpsInfo
+import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.core.location.LocationManagerCompat
@@ -65,6 +68,10 @@ data class DirectContact(
     val publicKey: String? = null,
     val binarySpeech: Boolean = false,
     val stcts: Boolean = false,
+    val role: String? = null,
+    val conversationId: String? = null,
+    val unreadCount: Int = 0,
+    val emergencyPriority: String? = null,
 )
 
 enum class DirectLinkStatus {
@@ -124,11 +131,7 @@ class WifiDirectTransport(private val context: Context) {
     private val manager = context.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
     private var channel = createChannel()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val nodeId = context.getSharedPreferences("itantra-node", Context.MODE_PRIVATE).let { preferences ->
-        preferences.getString("node-id", null) ?: UUID.randomUUID().toString().take(8).also {
-            preferences.edit().putString("node-id", it).apply()
-        }
-    }
+    val nodeId = HubWifiTransport.loadPersistentNodeId(context)
     private var nodeName = context.getSharedPreferences("itantra-profile", Context.MODE_PRIVATE)
         .getString("display-name", null)
         ?.takeIf { it.isNotBlank() }
@@ -146,6 +149,9 @@ class WifiDirectTransport(private val context: Context) {
     private val connections = ConcurrentHashMap<String, PeerConnection>()
     private val peerSessions = PeerSessionIndex<PeerConnection>()
     private val serviceVerifiedRescueAddresses = ConcurrentHashMap.newKeySet<String>()
+    private val peerNodeIds = ConcurrentHashMap<String, String>()
+    private val peerDisplayNames = ConcurrentHashMap<String, String>()
+    var allowRawPeers: Boolean = false
 
     private val _state = MutableStateFlow(
         if (manager == null || channel == null) unsupportedState() else DirectLinkState()
@@ -178,11 +184,18 @@ class WifiDirectTransport(private val context: Context) {
     val readReceipts = _readReceipts.asSharedFlow()
     private val _probeResults = MutableSharedFlow<Long>(extraBufferCapacity = 8)
     val probeResults = _probeResults.asSharedFlow()
+    private val _incomingImageChunks = MutableSharedFlow<ImageChunkPacket>(extraBufferCapacity = 1024)
+    val incomingImageChunks = _incomingImageChunks.asSharedFlow()
+    private val _imageAcks = MutableSharedFlow<ImageAckPacket>(extraBufferCapacity = 1024)
+    val imageAcks = _imageAcks.asSharedFlow()
+    private val _locateEvents = MutableSharedFlow<WireFrame.LocateControl>(extraBufferCapacity = 32)
+    val locateEvents = _locateEvents.asSharedFlow()
     private val _contacts = MutableStateFlow<List<DirectContact>>(emptyList())
     val contacts = _contacts.asStateFlow()
-    private var preferredLanguage = "hi"
+    private var preferredLanguage = "en"
     private var selectedPeerAddress: String? = null
     private var selectedPeerName: String? = null
+    @Volatile private var localDeviceAddress: String? = null
 
     private var registered = false
     private var closed = false
@@ -202,6 +215,9 @@ class WifiDirectTransport(private val context: Context) {
     private var negotiationGeneration = 0L
     private var discoveryStartedAt = 0L
     @Volatile private var discoveryCommandInFlight = false
+    @Volatile private var activeGroupNetworkName: String? = null
+    @Volatile private var activeGroupOwnerBssid: String? = null
+    @Volatile private var lastWifiScanRequestedAtMs = 0L
 
     private data class OutboundFrame(
         val raw: String,
@@ -227,7 +243,7 @@ class WifiDirectTransport(private val context: Context) {
         private var heartbeatJob: Job? = null
         var remoteNodeId: String? = null
         var remoteName: String = "iTantra phone"
-        var remoteLanguage: String = "hi"
+        var remoteLanguage: String = "en"
         var remotePublicKey: String? = null
         @Volatile var compactWire = false
         @Volatile var sessionWire = false
@@ -261,7 +277,21 @@ class WifiDirectTransport(private val context: Context) {
                 try {
                     val input = DataInputStream(socket.getInputStream())
                     while (isActive && !socket.isClosed) {
-                        handleFrame(this@PeerConnection, MessageCodec.decodeFrame(wire.read(input, sessionWire)))
+                        val frameText = try {
+                            wire.read(input, sessionWire)
+                        } catch (e: IOException) {
+                            throw e // Genuine socket disconnection
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Transient wire frame/sequence error: ${e.message}; resetting session wire and requesting state refresh")
+                            wire.reset()
+                            enqueue(rescueHello(), emergency = true)
+                            continue
+                        }
+                        try {
+                            handleFrame(this@PeerConnection, MessageCodec.decodeFrame(frameText))
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Frame handling error: ${e.message}")
+                        }
                     }
                 } catch (error: Exception) {
                     Log.w(TAG, "Peer frame rejected or connection ended: ${error.javaClass.simpleName}")
@@ -302,7 +332,29 @@ class WifiDirectTransport(private val context: Context) {
                     if (!enabled) resetConnection("Wi‑Fi Direct is disabled", DirectLinkStatus.ERROR)
                 }
                 WifiP2pManager.WIFI_P2P_PEERS_CHANGED_ACTION -> requestPeerList()
-                WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> requestConnectionInfo()
+                WifiP2pManager.WIFI_P2P_CONNECTION_CHANGED_ACTION -> {
+                    val networkInfo = if (Build.VERSION.SDK_INT >= 33) {
+                        intent.getParcelableExtra(WifiP2pManager.EXTRA_NETWORK_INFO, NetworkInfo::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(WifiP2pManager.EXTRA_NETWORK_INFO)
+                    }
+                    val p2pInfo = if (Build.VERSION.SDK_INT >= 33) {
+                        intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_INFO, WifiP2pInfo::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_INFO)
+                    }
+                    Log.d(TAG, "WIFI_P2P_CONNECTION_CHANGED_ACTION: networkInfo=${networkInfo?.isConnected}, p2pInfoGroupFormed=${p2pInfo?.groupFormed}")
+                    if (p2pInfo != null && p2pInfo.groupFormed) {
+                        onConnectionInfo(p2pInfo)
+                    } else {
+                        if (p2pInfo != null && !p2pInfo.groupFormed) {
+                            requestPeerList()
+                        }
+                        requestConnectionInfo()
+                    }
+                }
                 WifiP2pManager.WIFI_P2P_DISCOVERY_CHANGED_ACTION -> {
                     val discoveryState = intent.getIntExtra(WifiP2pManager.EXTRA_DISCOVERY_STATE, -1)
                     when (discoveryState) {
@@ -314,7 +366,16 @@ class WifiDirectTransport(private val context: Context) {
                     }
                 }
                 WifiP2pManager.WIFI_P2P_THIS_DEVICE_CHANGED_ACTION -> {
-                    Log.d(TAG, "Local Wi-Fi Direct identity changed")
+                    val selfDevice = if (Build.VERSION.SDK_INT >= 33) {
+                        intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_DEVICE, WifiP2pDevice::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(WifiP2pManager.EXTRA_WIFI_P2P_DEVICE)
+                    }
+                    selfDevice?.deviceAddress?.takeIf { it.isNotBlank() && it != "02:00:00:00:00:00" }?.let {
+                        localDeviceAddress = it
+                    }
+                    Log.d(TAG, "Local Wi-Fi Direct identity changed: ${selfDevice?.deviceName} (${selfDevice?.deviceAddress})")
                 }
             }
         }
@@ -323,7 +384,9 @@ class WifiDirectTransport(private val context: Context) {
     fun start() {
         closed = false
         if (registered) return
-        if (manager == null || channel == null) {
+        val mgr = manager
+        val ch = channel
+        if (mgr == null || ch == null) {
             _state.value = unsupportedState()
             return
         }
@@ -342,6 +405,76 @@ class WifiDirectTransport(private val context: Context) {
             context.registerReceiver(receiver, filter)
         }
         registered = true
+        if (Build.VERSION.SDK_INT >= 29 && hasNearbyPermission()) {
+            runCatching {
+                @SuppressLint("MissingPermission")
+                mgr.requestDeviceInfo(ch) { selfDevice ->
+                    selfDevice?.deviceAddress?.takeIf { it.isNotBlank() && it != "02:00:00:00:00:00" }?.let {
+                        localDeviceAddress = it
+                    }
+                }
+            }
+        }
+        deletePersistentGroups(mgr, ch)
+        setP2pDeviceName("iTantra-$nodeName")
+    }
+
+    private fun deletePersistentGroups(manager: WifiP2pManager, channel: WifiP2pManager.Channel) {
+        runCatching {
+            val requestMethod = WifiP2pManager::class.java.methods.firstOrNull {
+                it.name == "requestPersistentGroupInfo" && it.parameterTypes.size == 2
+            } ?: return
+            val listenerType = requestMethod.parameterTypes[1]
+            val deleteMethod = WifiP2pManager::class.java.methods.firstOrNull {
+                it.name == "deletePersistentGroup" && it.parameterTypes.size == 3
+            } ?: return
+            val proxy = java.lang.reflect.Proxy.newProxyInstance(
+                listenerType.classLoader,
+                arrayOf(listenerType),
+            ) { _, method, args ->
+                if (method.name == "onPersistentGroupInfoAvailable") {
+                    val groupListObj = args?.firstOrNull()
+                    val groups = runCatching {
+                        groupListObj?.javaClass?.methods?.firstOrNull { it.name == "getGroupList" }
+                            ?.invoke(groupListObj) as? Collection<*>
+                    }.getOrNull().orEmpty()
+                    groups.forEach { group ->
+                        val netId = runCatching {
+                            group?.javaClass?.methods?.firstOrNull { it.name == "getNetworkId" }
+                                ?.invoke(group) as? Int
+                        }.getOrNull()
+                        if (netId != null && netId >= 0) {
+                            runCatching { deleteMethod.invoke(manager, channel, netId, silentActionListener()) }
+                        }
+                    }
+                }
+                null
+            }
+            requestMethod.invoke(manager, channel, proxy)
+        }
+    }
+
+    fun setP2pDeviceName(name: String) {
+        val manager = manager ?: return
+        val channel = channel ?: return
+        try {
+            val method = manager.javaClass.getMethod(
+                "setDeviceName",
+                WifiP2pManager.Channel::class.java,
+                String::class.java,
+                WifiP2pManager.ActionListener::class.java,
+            )
+            method.invoke(manager, channel, name, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() {
+                    Log.i(TAG, "Wi-Fi Direct device name set to: $name")
+                }
+                override fun onFailure(reason: Int) {
+                    Log.w(TAG, "setDeviceName failed: ${reasonLabel(reason)}")
+                }
+            })
+        } catch (e: Throwable) {
+            Log.d(TAG, "setDeviceName reflection call omitted: ${e.message}")
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -442,20 +575,8 @@ class WifiDirectTransport(private val context: Context) {
         runCatching {
             manager.requestConnectionInfo(channel) { info ->
                 if (info.groupFormed && info.isGroupOwner) {
-                    if (Build.VERSION.SDK_INT >= 29) {
-                        manager.requestGroupInfo(channel) { group ->
-                            if (group != null && group.frequency in 2_400..2_500) {
-                                onConnectionInfo(info)
-                                _state.value = _state.value.copy(detail = "2.4 GHz rescue station restored · ready for SOS traffic")
-                            } else {
-                                Log.i(TAG, "Replacing incompatible restored P2P group at ${group?.frequency ?: 0} MHz")
-                                hostRelay()
-                            }
-                        }
-                    } else {
-                        onConnectionInfo(info)
-                        _state.value = _state.value.copy(detail = "Rescue station restored · ready for SOS traffic")
-                    }
+                    onConnectionInfo(info)
+                    _state.value = _state.value.copy(detail = "Rescue station restored · ready for SOS traffic")
                 } else {
                     hostRelay()
                 }
@@ -467,10 +588,25 @@ class WifiDirectTransport(private val context: Context) {
     private fun beginFreshDiscovery(manager: WifiP2pManager, channel: WifiP2pManager.Channel) {
         resetConnection("Searching for the nearest relay", DirectLinkStatus.DISCOVERING)
         serviceVerifiedRescueAddresses.clear()
-        manager.cancelConnect(channel, object : WifiP2pManager.ActionListener {
-            override fun onSuccess() = startAppropriateDiscovery(manager, channel, 0)
-            override fun onFailure(reason: Int) = startAppropriateDiscovery(manager, channel, 0)
-        })
+        val proceed = {
+            manager.cancelConnect(channel, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() = startAppropriateDiscovery(manager, channel, 0)
+                override fun onFailure(reason: Int) = startAppropriateDiscovery(manager, channel, 0)
+            })
+        }
+        runCatching {
+            manager.requestGroupInfo(channel) { group ->
+                if (group != null) {
+                    Log.i(TAG, "Removing lingering P2P group: ${group.networkName}")
+                    manager.removeGroup(channel, object : WifiP2pManager.ActionListener {
+                        override fun onSuccess() = proceed()
+                        override fun onFailure(reason: Int) = proceed()
+                    })
+                } else {
+                    proceed()
+                }
+            }
+        }.onFailure { proceed() }
     }
 
     @SuppressLint("MissingPermission")
@@ -479,19 +615,23 @@ class WifiDirectTransport(private val context: Context) {
         channel: WifiP2pManager.Channel,
         attempt: Int = 0,
     ) {
-        // Immediately start active raw P2P probe discovery so radio hardware scans over the air
-        // without waiting or requiring users to open Android system settings.
-        discoverPeersNow(manager, channel, attempt)
-        if (emergencyAutoConnect && !rescueStationMode) {
+        // Always register and advertise this phone's iTantra DNS-SD service
+        runCatching { advertiseRescueService(manager, channel) }.onFailure {
+            Log.w(TAG, "Could not initialize rescue-service advertisement", it)
+        }
+        // Always start DNS-SD service discovery so we only see other iTantra devices
+        if (!rescueStationMode) {
             runCatching { discoverRescueServices(manager, channel, attempt) }.onFailure {
                 Log.w(TAG, "P2P rescue-service discovery could not initialize; peer discovery active", it)
             }
         }
+        // Immediately start active raw P2P probe discovery so radio hardware scans over the air
+        discoverPeersNow(manager, channel, attempt)
     }
 
     /**
      * Advertised P2P DNS-SD is available before association, unlike ordinary LAN
-     * NSD. It lets a seeker identify an iTantra rescue station without depending
+     * NSD. It lets a seeker identify an iTantra node without depending
      * on an OEM device name or opening the vendor Wi-Fi Direct settings screen.
      */
     @SuppressLint("MissingPermission")
@@ -506,12 +646,12 @@ class WifiDirectTransport(private val context: Context) {
             channel,
             { instanceName, registrationType, device ->
                 if (RescueServiceIdentity.matchesService(instanceName, registrationType)) {
-                    recordVerifiedRescuePeer(device)
+                    recordVerifiedRescuePeer(device, null)
                 }
             },
             { fullDomainName, record, device ->
                 if (RescueServiceIdentity.matchesTxtRecord(fullDomainName, record)) {
-                    recordVerifiedRescuePeer(device)
+                    recordVerifiedRescuePeer(device, record)
                 }
             },
         )
@@ -529,7 +669,7 @@ class WifiDirectTransport(private val context: Context) {
                                 override fun onSuccess() {
                                     discoveryCommandInFlight = false
                                     _state.value = _state.value.copy(
-                                        detail = "SOS search active · identifying iTantra rescue stations",
+                                        detail = "Searching for nearby iTantra nodes (_itantra._tcp)",
                                     )
                                     startDiscoveryWatchdog(manager, channel)
                                     val generation = negotiationGeneration
@@ -541,7 +681,7 @@ class WifiDirectTransport(private val context: Context) {
                                             _state.value.status == DirectLinkStatus.DISCOVERING &&
                                             serviceVerifiedRescueAddresses.isEmpty()
                                         ) {
-                                            Log.i(TAG, "No DNS-SD answer yet; starting raw OEM-compatible peer discovery")
+                                            Log.i(TAG, "No DNS-SD answer yet; continuing peer discovery sweep")
                                             discoverPeersNow(manager, channel)
                                         }
                                     }
@@ -580,25 +720,47 @@ class WifiDirectTransport(private val context: Context) {
         }.onFailure { startRequest() }
     }
 
-    private fun recordVerifiedRescuePeer(device: WifiP2pDevice) {
-        val peer = device.toDirectPeer()
-        serviceVerifiedRescueAddresses += peer.address
+    private fun recordVerifiedRescuePeer(device: WifiP2pDevice, record: Map<String, String>? = null) {
+        val directPeer = device.toDirectPeer()
+        serviceVerifiedRescueAddresses += directPeer.address
+        record?.get("nodeId")?.takeIf { it.isNotBlank() }?.let { peerNodeIds[directPeer.address] = it }
+        val customName = record?.get("name")?.takeIf { it.isNotBlank() }
+        if (customName != null) {
+            peerDisplayNames[directPeer.address] = customName
+        }
+        val existing = _peers.value.firstOrNull { it.address == directPeer.address }
+        val liveState = when {
+            existing != null && existing.state in setOf(DirectPeerState.AVAILABLE, DirectPeerState.CONNECTING, DirectPeerState.CONNECTED) -> existing.state
+            directPeer.state in setOf(DirectPeerState.AVAILABLE, DirectPeerState.CONNECTING, DirectPeerState.CONNECTED) -> directPeer.state
+            else -> DirectPeerState.AVAILABLE
+        }
+        val resolvedName = customName
+            ?: existing?.name?.takeUnless { it.isBlank() || it == "Android device" }
+            ?: directPeer.name
+        val peer = directPeer.copy(
+            name = resolvedName,
+            state = liveState,
+            isGroupOwner = (existing?.isGroupOwner == true) || directPeer.isGroupOwner,
+        )
         serviceFallbackJob?.cancel()
         serviceFallbackJob = null
         _peers.value = (_peers.value.filterNot { it.address == peer.address } + peer)
-        Log.i(TAG, "Verified iTantra rescue service from ${peer.name} (${peer.address})")
+        Log.i(TAG, "Verified iTantra rescue service from ${peer.name} (${peer.address}) state=${peer.state}")
         if (_state.value.status == DirectLinkStatus.DISCOVERING) scheduleAutomaticConnection()
     }
 
     @SuppressLint("MissingPermission")
     private fun advertiseRescueService(manager: WifiP2pManager, channel: WifiP2pManager.Channel) {
         val serviceInfo = WifiP2pDnsSdServiceInfo.newInstance(
-            "$RESCUE_SERVICE_INSTANCE_PREFIX-$nodeId",
+            "iTantraNode",
             RESCUE_SERVICE_TYPE,
             mapOf(
+                "app" to "itantra",
+                "nodeId" to nodeId,
+                "name" to nodeName,
+                "lang" to preferredLanguage,
                 "role" to RESCUE_SERVICE_ROLE,
                 "protocol" to RESCUE_PROTOCOL,
-                "node" to nodeId,
                 "port" to PORT.toString(),
             ),
         )
@@ -606,12 +768,10 @@ class WifiDirectTransport(private val context: Context) {
             runCatching {
                 manager.addLocalService(channel, serviceInfo, object : WifiP2pManager.ActionListener {
                     override fun onSuccess() {
-                        Log.i(TAG, "Pre-association iTantra rescue service is advertised")
+                        Log.i(TAG, "Pre-association iTantra rescue service is advertised (_itantra._tcp)")
                     }
 
                     override fun onFailure(reason: Int) {
-                        // Group hosting remains useful to old app versions even when an
-                        // OEM temporarily refuses DNS-SD registration.
                         Log.w(TAG, "Rescue-service advertisement failed: ${reasonLabel(reason)}")
                     }
                 })
@@ -734,6 +894,35 @@ class WifiDirectTransport(private val context: Context) {
         }
     }
 
+    private fun isForbiddenDisplayOrPrinter(device: WifiP2pDevice): Boolean =
+        RescuePeerSelector.isForbiddenDeviceName(device.deviceName, device.primaryDeviceType)
+
+    fun isItantraDevice(device: WifiP2pDevice): Boolean {
+        if (isForbiddenDisplayOrPrinter(device)) {
+            Log.d(TAG, "Ignoring display/printer Wi-Fi Direct device: ${device.deviceName} (${device.deviceAddress})")
+            return false
+        }
+        if (device.deviceAddress in serviceVerifiedRescueAddresses) return true
+        val name = device.deviceName ?: ""
+        if (name.contains("itantra", ignoreCase = true)) return true
+        // Allow peer mobile phones not named "itantra" (e.g. "[Phone] Galaxy F15 5G", "OPPO A78") while blacklisting TVs/printers
+        return true
+    }
+
+    fun isItantraPeer(peer: DirectPeer): Boolean {
+        if (!RescuePeerSelector.isCompatiblePhonePeer(peer.name)) return false
+        if (peer.address in serviceVerifiedRescueAddresses) return true
+        return true
+    }
+
+    private fun isLocalPreferredGroupOwner(peerAddress: String): Boolean =
+        RescuePeerSelector.isPreferredInitiator(
+            localNodeId = nodeId,
+            peerNodeId = peerNodeIds[peerAddress],
+            localDeviceAddress = localDeviceAddress,
+            peerAddress = peerAddress,
+        )
+
     @SuppressLint("MissingPermission")
     fun connect(peer: DirectPeer) {
         val manager = manager
@@ -746,8 +935,15 @@ class WifiDirectTransport(private val context: Context) {
             fail("Nearby-device permission missing")
             return
         }
+        if (!isItantraPeer(peer)) {
+            Log.w(TAG, "Refusing connection to non-iTantra device: ${peer.name} (${peer.address})")
+            _state.value = _state.value.copy(detail = "Cannot connect to non-iTantra device: ${peer.name}")
+            return
+        }
         selectedPeerAddress = peer.address
         selectedPeerName = peer.name
+        autoConnectJob?.cancel()
+        autoConnectJob = null
         fastReuseJob?.cancel()
         fastReuseJob = null
         discoveryWatchdogJob?.cancel()
@@ -764,12 +960,10 @@ class WifiDirectTransport(private val context: Context) {
             "Request sent · this phone should wait; Android controls the receiving phone",
             activePeerAddress = peer.address,
         )
-        val config = freshConnectionConfig(peer.address)
-        runCatching {
-            // Initiate connection directly without stopping discovery.
-            // On modern Android (11-16), calling stopPeerDiscovery drops the peer from supplicant cache.
-            connectNow(manager, channel, config, peer, 0, generation)
-        }.onFailure { fail("Connection could not start: ${it.message ?: it.javaClass.simpleName}") }
+        val config = freshConnectionConfig(peer)
+        // Connect directly without calling stopPeerDiscovery so Android does not flush its
+        // internal mPeers scan cache, which would cause manager.connect to immediately fail.
+        connectNow(manager, channel, config, peer, 0, generation)
     }
 
     /**
@@ -781,36 +975,32 @@ class WifiDirectTransport(private val context: Context) {
      * The public Builder works on current Android releases, but Samsung's Android 10
      * implementation throws `network name must be non-empty` even when a peer device
      * address is supplied. Fall back to the legacy PBC configuration on affected OEMs.
-     * Reflection is only used to avoid stale persistent groups on Android 10 and below;
-     * failure is harmless because normal PBC negotiation still remains available.
+     * Reflection forces netId = -1 (TEMPORARY_NETWORK_ID) on all Android versions so Android
+     * never reinvokes stale persistent credentials.
      */
-    @SuppressLint("NewApi", "SoonBlockedPrivateApi")
-    private fun freshConnectionConfig(peerAddress: String): WifiP2pConfig {
-        if (Build.VERSION.SDK_INT >= 29) {
-            runCatching {
-                val config = WifiP2pConfig.Builder()
-                    .setDeviceAddress(MacAddress.fromString(peerAddress))
-                    .build()
-                config.groupOwnerIntent = 0
-                config
-            }.onSuccess { return it }.onFailure {
-                Log.w(TAG, "Modern P2P peer configuration rejected; using OEM-safe PBC fallback", it)
-            }
+    @SuppressLint("SoonBlockedPrivateApi")
+    private fun freshConnectionConfig(peer: DirectPeer): WifiP2pConfig {
+        val goIntent = if (peer.isGroupOwner) {
+            Log.i(TAG, "Target peer ${peer.name} is already Group Owner; setting groupOwnerIntent = 0 (Client join)")
+            0
+        } else {
+            val isPreferredGo = isLocalPreferredGroupOwner(peer.address)
+            val intent = if (isPreferredGo) 14 else 1
+            Log.i(TAG, "Target peer ${peer.name} is not Group Owner; localPreferredGO=$isPreferredGo, groupOwnerIntent=$intent")
+            intent
         }
         @Suppress("DEPRECATION")
         return WifiP2pConfig().apply legacyConfig@{
-            deviceAddress = peerAddress
+            deviceAddress = peer.address
             wps.setup = WpsInfo.PBC
-            groupOwnerIntent = 0
-            if (Build.VERSION.SDK_INT <= 29) {
-                runCatching {
-                    WifiP2pConfig::class.java.getDeclaredField("netId").apply {
-                        isAccessible = true
-                        setInt(this@legacyConfig, TEMPORARY_NETWORK_ID)
-                    }
-                }.onFailure {
-                    Log.w(TAG, "Could not force a temporary legacy P2P group", it)
+            groupOwnerIntent = goIntent
+            runCatching {
+                WifiP2pConfig::class.java.getDeclaredField("netId").apply {
+                    isAccessible = true
+                    setInt(this@legacyConfig, TEMPORARY_NETWORK_ID)
                 }
+            }.onFailure {
+                Log.w(TAG, "Could not force a temporary legacy P2P group", it)
             }
         }
     }
@@ -825,9 +1015,11 @@ class WifiDirectTransport(private val context: Context) {
         generation: Long,
     ) {
         if (generation != negotiationGeneration) return
+        Log.i(TAG, "connectNow: Connecting to ${peer.name} (${peer.address}), isGO=${peer.isGroupOwner}, intent=${config.groupOwnerIntent}, wpsSetup=${config.wps.setup}")
         runCatching {
             manager.connect(channel, config, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
+                    Log.i(TAG, "manager.connect onSuccess for ${peer.name}")
                     _state.value = DirectLinkState(
                         DirectLinkStatus.CONNECTING,
                         peer.name,
@@ -836,11 +1028,32 @@ class WifiDirectTransport(private val context: Context) {
                     )
                     pairingTimeoutJob?.cancel()
                     pairingTimeoutJob = scope.launch {
-                        val attempts = (PAIRING_TIMEOUT_MS / CONNECTION_POLL_MS).toInt()
-                        repeat(attempts) {
+                        var secondsElapsed = 0
+                        while (isActive && secondsElapsed < 25) {
+                            val waitMs = if (secondsElapsed == 0) 2000L else 1000L
+                            delay(waitMs)
+                            secondsElapsed += (waitMs / 1000).toInt()
                             if (_state.value.wifiGroupFormed) return@launch
+                            Log.d(TAG, "Fallback poll: requesting connection info ($secondsElapsed s elapsed)...")
                             requestConnectionInfo()
-                            delay(CONNECTION_POLL_MS)
+                            // 8-second fallback: if GO negotiation hangs and we are the preferred GO, createGroup directly
+                            if (!peer.isGroupOwner && secondsElapsed >= 8 && !_state.value.wifiGroupFormed && isLocalPreferredGroupOwner(peer.address)) {
+                                Log.i(TAG, "GO negotiation timed out after ${secondsElapsed}s; falling back to createGroup() as preferred host")
+                                val fallbackListener = object : WifiP2pManager.ActionListener {
+                                    override fun onSuccess() {
+                                        Log.i(TAG, "Fallback createGroup succeeded")
+                                        requestConnectionInfo()
+                                    }
+                                    override fun onFailure(reason: Int) {
+                                        Log.w(TAG, "Fallback createGroup failed: ${reasonLabel(reason)}")
+                                    }
+                                }
+                                manager.cancelConnect(channel, object : WifiP2pManager.ActionListener {
+                                    override fun onSuccess() = createPreferredGroup(manager, channel, fallbackListener)
+                                    override fun onFailure(reason: Int) = createPreferredGroup(manager, channel, silentActionListener())
+                                })
+                                break
+                            }
                         }
                         if (!_state.value.wifiGroupFormed) {
                             fail("Pairing timed out · restart Rescue Station on the receiving phone and try once more")
@@ -848,6 +1061,7 @@ class WifiDirectTransport(private val context: Context) {
                     }
                 }
                 override fun onFailure(reason: Int) {
+                    Log.w(TAG, "manager.connect onFailure for ${peer.name}: reason=${reasonLabel(reason)} ($reason), attempt=$attempt")
                     if (reason == WifiP2pManager.ERROR && attempt < MAX_SYSTEM_RECOVERY_ATTEMPTS) {
                         waitForOemNegotiation(manager, channel, config, peer, attempt, generation, reason)
                     } else if (isRecoverable(reason) && attempt < MAX_SYSTEM_RECOVERY_ATTEMPTS) {
@@ -940,18 +1154,7 @@ class WifiDirectTransport(private val context: Context) {
         scope.launch {
             delay(RECOVERY_BASE_DELAY_MS * attempt)
             if (generation != negotiationGeneration) return@launch
-            if (Build.VERSION.SDK_INT < 29) {
-                discoverPeersNow(manager, channel)
-                delay(1_200)
-                if (generation == negotiationGeneration) connectNow(manager, channel, config, peer, attempt, generation)
-                return@launch
-            }
-            runCatching {
-                manager.stopPeerDiscovery(channel, object : WifiP2pManager.ActionListener {
-                    override fun onSuccess() = connectNow(manager, channel, config, peer, attempt, generation)
-                    override fun onFailure(reason: Int) = connectNow(manager, channel, config, peer, attempt, generation)
-                })
-            }.onFailure { connectNow(manager, channel, config, peer, attempt, generation) }
+            connectNow(manager, channel, config, peer, attempt, generation)
         }
     }
 
@@ -1043,28 +1246,64 @@ class WifiDirectTransport(private val context: Context) {
                 } else fail(finalFailureText("Host relay", reason))
             }
         }
-        if (Build.VERSION.SDK_INT >= 29) {
-            // First attempt standard group creation so clients can connect via standard WPS PBC.
-            runCatching {
-                manager.createGroup(channel, listener)
-            }.onFailure { error ->
-                Log.w(TAG, "Standard createGroup failed, falling back to 2.4 GHz builder", error)
-                runCatching {
-                    val config = WifiP2pConfig.Builder()
-                        .setNetworkName("DIRECT-iT-iTantra-$nodeId")
-                        .setPassphrase(rescueGroupPassphrase)
-                        .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_2GHZ)
-                        .enablePersistentMode(false)
-                        .build()
-                    manager.createGroup(channel, config, listener)
-                }.onFailure { fbError ->
-                    Log.e(TAG, "Could not create the 2.4 GHz rescue group configuration", fbError)
-                    fail("Rescue group could not start: ${fbError.message ?: fbError.javaClass.simpleName}")
+        createPreferredGroup(manager, channel, listener)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createPreferredGroup(
+        manager: WifiP2pManager,
+        channel: WifiP2pManager.Channel,
+        listener: WifiP2pManager.ActionListener,
+    ) {
+        // Use standard WPS-PBC createGroup first so ColorOS/One UI/Android 11-16 clients can
+        // join via Provision Discovery PBC without autonomous SoftAP REINVOKE failures.
+        val triedStandard = runCatching {
+            manager.createGroup(channel, object : WifiP2pManager.ActionListener {
+                override fun onSuccess() = listener.onSuccess()
+                override fun onFailure(reason: Int) {
+                    if (reason == WifiP2pManager.ERROR && Build.VERSION.SDK_INT >= 29) {
+                        Log.w(TAG, "Standard createGroup returned ERROR; trying explicit 2.4 GHz builder")
+                        create24GhzBuilderGroup(manager, channel, listener, fallbackErrorReason = reason)
+                    } else {
+                        listener.onFailure(reason)
+                    }
                 }
-            }
+            })
+        }
+        if (triedStandard.isSuccess) return
+        Log.w(TAG, "Standard createGroup threw; trying explicit 2.4 GHz builder", triedStandard.exceptionOrNull())
+        if (Build.VERSION.SDK_INT >= 29) {
+            create24GhzBuilderGroup(manager, channel, listener, fallbackErrorReason = WifiP2pManager.ERROR)
         } else {
-            @Suppress("DEPRECATION")
-            manager.createGroup(channel, listener)
+            val err = triedStandard.exceptionOrNull()
+            fail("Rescue group could not start: ${err?.message ?: err?.javaClass?.simpleName}")
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun create24GhzBuilderGroup(
+        manager: WifiP2pManager,
+        channel: WifiP2pManager.Channel,
+        listener: WifiP2pManager.ActionListener,
+        fallbackErrorReason: Int,
+    ) {
+        if (Build.VERSION.SDK_INT < 29) {
+            listener.onFailure(fallbackErrorReason)
+            return
+        }
+        val shortId = nodeId.replace("-", "").take(8).ifBlank { "node" }
+        val passphrase = rescueGroupPassphrase.padEnd(8, '0').take(63)
+        runCatching {
+            val config = WifiP2pConfig.Builder()
+                .setNetworkName("DIRECT-iT-iTantra-$shortId")
+                .setPassphrase(passphrase)
+                .setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_2GHZ)
+                .enablePersistentMode(false)
+                .build()
+            manager.createGroup(channel, config, listener)
+        }.onFailure { error ->
+            Log.e(TAG, "Could not create the rescue group", error)
+            fail("Rescue group could not start: ${error.message ?: error.javaClass.simpleName}")
         }
     }
 
@@ -1118,6 +1357,7 @@ class WifiDirectTransport(private val context: Context) {
 
     fun updateNodeName(name: String) {
         nodeName = name.trim().take(40).ifBlank { nodeName }
+        setP2pDeviceName("iTantra-$nodeName")
         identifiedConnections().forEach {
             it.enqueue(rescueHello(), emergency = true)
         }
@@ -1151,13 +1391,94 @@ class WifiDirectTransport(private val context: Context) {
         }
     }
 
+    fun sendImageChunk(chunk: ImageChunkPacket): Boolean {
+        val targets = identifiedConnections().takeIf { it.isNotEmpty() } ?: activeConnections()
+        val target = targets.firstOrNull { it.remoteNodeId == chunk.recipientId } ?: targets.firstOrNull() ?: return false
+        target.enqueue(RescueImageCodec.encodeChunkToWire(chunk), false)
+        return true
+    }
+
+    fun sendImageAck(ack: ImageAckPacket): Boolean {
+        val targets = identifiedConnections().takeIf { it.isNotEmpty() } ?: activeConnections()
+        val target = targets.firstOrNull { it.remoteNodeId == ack.recipientId } ?: targets.firstOrNull() ?: return false
+        target.enqueue(RescueImageCodec.encodeAckToWire(ack), false)
+        return true
+    }
+
+    fun sendLocateControl(
+        action: String,
+        sessionId: String,
+        rssi: Int? = null,
+        timestampMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        val targets = identifiedConnections().takeIf { it.isNotEmpty() } ?: activeConnections()
+        if (targets.isEmpty()) return false
+        val raw = MessageCodec.encodeLocateControl(action, sessionId, nodeId, rssi, timestampMs)
+        targets.forEach { it.enqueue(raw, emergency = true) }
+        return true
+    }
+
+    @SuppressLint("MissingPermission")
+    fun sampleRssi(): Int? {
+        val groupSsid = activeGroupNetworkName
+        val groupBssid = activeGroupOwnerBssid
+        if (groupSsid.isNullOrBlank() && groupBssid.isNullOrBlank()) return null
+        val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return null
+        val connectionInfo = runCatching { wifiManager.connectionInfo }.getOrNull()
+        val connectedSsid = connectionInfo?.ssid?.removeSurrounding("\"")?.takeIf { it != "<unknown ssid>" }
+        val connectedBssid = connectionInfo?.bssid?.takeIf { it != "02:00:00:00:00:00" }
+        val matchesConnectedGroup =
+            (!groupSsid.isNullOrBlank() && connectedSsid == groupSsid) ||
+                (!groupBssid.isNullOrBlank() && connectedBssid.equals(groupBssid, ignoreCase = true))
+        if (matchesConnectedGroup) {
+            val rssi = connectionInfo?.rssi
+            if (rssi != null && rssi in -110..-10) return rssi
+        }
+        if (groupOwner || !hasNearbyPermission()) return null
+        val nowMs = SystemClock.elapsedRealtime()
+        if (nowMs - lastWifiScanRequestedAtMs >= 4_000L) {
+            lastWifiScanRequestedAtMs = nowMs
+            @Suppress("DEPRECATION")
+            runCatching { wifiManager.startScan() }
+        }
+        val scanResults = runCatching { wifiManager.scanResults }.getOrNull().orEmpty()
+        val nowUs = nowMs * 1_000L
+        val match = scanResults.firstOrNull { result ->
+            val ageUs = nowUs - result.timestamp
+            val fresh = ageUs in 0L..15_000_000L
+            fresh && (
+                (!groupSsid.isNullOrBlank() && result.SSID == groupSsid) ||
+                    (!groupBssid.isNullOrBlank() && result.BSSID.equals(groupBssid, ignoreCase = true))
+                )
+        }
+        return match?.level?.takeIf { it in -110..-10 }
+    }
+
     @SuppressLint("MissingPermission")
     fun disconnect() {
         emergencyAutoConnect = false
         rescueStationMode = false
         emergencyRecoveryJob?.cancel()
         emergencyRecoveryJob = null
+        pairingTimeoutJob?.cancel()
+        pairingTimeoutJob = null
+        autoConnectJob?.cancel()
+        autoConnectJob = null
+        discoveryWatchdogJob?.cancel()
+        discoveryWatchdogJob = null
+        discoveryRestartJob?.cancel()
+        discoveryRestartJob = null
+        serviceFallbackJob?.cancel()
+        serviceFallbackJob = null
         negotiationGeneration += 1
+        serviceVerifiedRescueAddresses.clear()
+        peerNodeIds.clear()
+        peerDisplayNames.clear()
+        _peers.value = emptyList()
+        runCatching {
+            val frame = MessageCodec.encodeDisconnect(nodeId, "User requested disconnect")
+            activeConnections().forEach { it.enqueue(frame, emergency = true) }
+        }
         val manager = manager
         val channel = channel
         resetConnection("Session ended · choose Create or Join to connect again")
@@ -1173,6 +1494,7 @@ class WifiDirectTransport(private val context: Context) {
             })
             manager.clearServiceRequests(channel, silentActionListener())
             manager.clearLocalServices(channel, silentActionListener())
+            deletePersistentGroups(manager, channel)
         }
     }
 
@@ -1192,9 +1514,18 @@ class WifiDirectTransport(private val context: Context) {
         if (!hasNearbyPermission()) return
         runCatching {
             manager.requestPeers(channel) { list ->
-                _peers.value = list.deviceList.map { it.toDirectPeer() }
+                val itantraDevices = list.deviceList.filter { device -> isItantraDevice(device) }
+                Log.d(TAG, "requestPeers returned ${list.deviceList.size} devices. Filtered iTantra devices=${itantraDevices.size}: ${itantraDevices.joinToString { "${it.deviceName} (${it.deviceAddress}) isGO=${it.isGroupOwner}" }}")
+                _peers.value = itantraDevices.map { device ->
+                    val customName = peerDisplayNames[device.deviceAddress]
+                    if (customName != null) {
+                        device.toDirectPeer().copy(name = customName)
+                    } else {
+                        device.toDirectPeer()
+                    }
+                }
                 if (_peers.value.isEmpty() && _state.value.status == DirectLinkStatus.DISCOVERING) {
-                    _state.value = _state.value.copy(detail = "Active P2P scan running · keep iTantra open on both phones")
+                    _state.value = _state.value.copy(detail = "Active P2P scan running · looking for iTantra nodes")
                 } else if (_peers.value.isNotEmpty() && _state.value.status == DirectLinkStatus.DISCOVERING) {
                     scheduleAutomaticConnection()
                 }
@@ -1219,10 +1550,13 @@ class WifiDirectTransport(private val context: Context) {
         ranked.forEachIndexed { index, peer ->
             Log.d(TAG, "scheduleAutomaticConnection: Peer ${peer.name} rank=$index groupOwner=${peer.isGroupOwner}")
         }
-        val unambiguous = best.address in serviceVerifiedRescueAddresses || candidates.size == 1 ||
-            candidates.count { it.isGroupOwner } == 1 || (trustFresh && best.name == trustedName)
-        if (!unambiguous && !emergencyAutoConnect) {
-            _state.value = _state.value.copy(detail = "${candidates.size} phones found · select the intended relay")
+        val verified = best.isGroupOwner ||
+            best.address in serviceVerifiedRescueAddresses ||
+            best.name.contains("itantra", ignoreCase = true) ||
+            (trustFresh && best.name == trustedName) ||
+            candidates.size == 1
+        if (!verified && !emergencyAutoConnect) {
+            Log.d(TAG, "Candidate ${best.name} (${best.address}) is not verified via _itantra._tcp; awaiting verification")
             return
         }
         _state.value = _state.value.copy(
@@ -1230,7 +1564,11 @@ class WifiDirectTransport(private val context: Context) {
                 "SOS search · ${best.name} selected automatically"
             } else "Fast Mesh · ${best.name} selected automatically in ${System.currentTimeMillis() - discoveryStartedAt} ms",
         )
-        val connectDelay = if (best.isGroupOwner || emergencyAutoConnect) AUTO_CONNECT_DELAY_MS else (AUTO_CONNECT_DELAY_MS + 1800L)
+        val connectDelay = when {
+            best.isGroupOwner || emergencyAutoConnect -> AUTO_CONNECT_DELAY_MS
+            isLocalPreferredGroupOwner(best.address) -> AUTO_CONNECT_DELAY_MS + 600L
+            else -> AUTO_CONNECT_DELAY_MS + 3_200L
+        }
         autoConnectJob?.cancel()
         autoConnectJob = scope.launch {
             delay(connectDelay)
@@ -1248,6 +1586,21 @@ class WifiDirectTransport(private val context: Context) {
         }.onFailure { fail("Could not read connection state: ${it.message ?: it.javaClass.simpleName}") }
     }
 
+    @SuppressLint("MissingPermission")
+    private fun requestActiveGroupMetadata() {
+        val manager = manager ?: return
+        val channel = channel ?: return
+        if (!hasNearbyPermission()) return
+        runCatching {
+            manager.requestGroupInfo(channel) { group ->
+                activeGroupNetworkName = group?.networkName?.takeIf { it.isNotBlank() }
+                activeGroupOwnerBssid = group?.owner?.deviceAddress?.takeIf {
+                    it.isNotBlank() && it != "02:00:00:00:00:00"
+                }
+            }
+        }
+    }
+
     private fun onConnectionInfo(info: WifiP2pInfo) {
         if (!info.groupFormed) {
             val linkWasActive = connections.isNotEmpty() || connectionJob?.isActive == true || _state.value.wifiGroupFormed
@@ -1263,6 +1616,8 @@ class WifiDirectTransport(private val context: Context) {
         }
         emergencyRecoveryJob?.cancel()
         emergencyRecoveryJob = null
+        autoConnectJob?.cancel()
+        autoConnectJob = null
         discoveryWatchdogJob?.cancel()
         discoveryWatchdogJob = null
         discoveryRestartJob?.cancel()
@@ -1271,6 +1626,7 @@ class WifiDirectTransport(private val context: Context) {
         serviceFallbackJob = null
         discoveryCommandInFlight = false
         groupOwner = info.isGroupOwner
+        requestActiveGroupMetadata()
         pairingTimeoutJob?.cancel()
         pairingTimeoutJob = null
         _state.value = DirectLinkState(
@@ -1287,11 +1643,21 @@ class WifiDirectTransport(private val context: Context) {
             "P2P group formed: owner=$groupOwner host=$groupOwnerHost; opening TCP only on the Wi-Fi Direct path",
         )
         if (groupOwner) {
-            if (groupOwnerHost == null) {
-                fail("Wi-Fi Direct group has no Group Owner IP yet")
-            } else if (connectionJob?.isActive != true) {
-                startServer(groupOwnerHost)
-            } else publishConnectionState()
+            // Start wildcard ServerSocket immediately even if groupOwnerAddress is null on the first broadcast.
+            if (connectionJob?.isActive != true) {
+                startServer(groupOwnerHost ?: "0.0.0.0")
+            } else {
+                publishConnectionState()
+            }
+        } else if (groupOwnerHost == null) {
+            Log.d(TAG, "P2P group formed as client before Group Owner IP arrived; polling connection info")
+            val generation = negotiationGeneration
+            scope.launch {
+                delay(350L)
+                if (generation == negotiationGeneration && connections.isEmpty() && connectionJob?.isActive != true) {
+                    requestConnectionInfo()
+                }
+            }
         } else if (connections.isEmpty() && connectionJob?.isActive != true) {
             startClient(groupOwnerHost)
         } else {
@@ -1308,13 +1674,11 @@ class WifiDirectTransport(private val context: Context) {
         serverStartInFlight = true
         connectionJob = scope.launch {
             try {
-                val groupOwnerAddress = InetAddress.getByName(groupOwnerHost)
                 serverSocket = ServerSocket().apply {
                     reuseAddress = true
-                    // Never expose or accept this service through wlan0/router LAN.
-                    // requestConnectionInfo() supplies the address owned by the GO's
-                    // Wi-Fi Direct interface (normally 192.168.49.1).
-                    bind(InetSocketAddress(groupOwnerAddress, PORT))
+                    // Bind to wildcard PORT so ServerSocket starts listening immediately
+                    // without waiting for the kernel interface IPv4 assignment delay.
+                    bind(InetSocketAddress(PORT))
                 }
                 Log.i(TAG, "P2P relay listening on ${serverSocket!!.localSocketAddress}")
                 publishConnectionState()
@@ -1337,23 +1701,33 @@ class WifiDirectTransport(private val context: Context) {
                 fail("Invalid Wi-Fi Direct Group Owner IP")
                 return@launch
             }
-            repeat(15) { attempt ->
-                val result = runCatching {
-                    val candidate = Socket().apply {
-                        keepAlive = true
-                        tcpNoDelay = true
-                        // Try binding to the P2P interface address on the GO subnet if available.
-                        p2pAddressFor(groupOwnerAddress)?.let { localP2pAddress ->
-                            runCatching { bind(InetSocketAddress(localP2pAddress, 0)) }
-                        }
-                        connect(InetSocketAddress(groupOwnerAddress, PORT), 2_500)
+            repeat(20) { attempt ->
+                val localP2pAddress = p2pAddressFor(groupOwnerAddress)
+                if (localP2pAddress == null && attempt < 10) {
+                    if (attempt == 0 || attempt == 5) {
+                        Log.d(TAG, "Waiting for local P2P subnet IPv4 before TCP dial (GO=$host, attempt=${attempt + 1})")
                     }
-                    Log.i(TAG, "P2P socket connected ${candidate.localSocketAddress} -> ${candidate.remoteSocketAddress}")
-                    registerConnection(candidate)
+                    delay(200L)
+                } else {
+                    var candidate: Socket? = null
+                    val result = runCatching {
+                        candidate = Socket().apply {
+                            keepAlive = true
+                            tcpNoDelay = true
+                            // Bind strictly to the P2P subnet IPv4 when assigned so Wi-Fi STA never hijacks the route.
+                            localP2pAddress?.let { p2pAddr ->
+                                runCatching { bind(InetSocketAddress(p2pAddr, 0)) }
+                            }
+                            connect(InetSocketAddress(groupOwnerAddress, PORT), 1500)
+                        }
+                        Log.i(TAG, "P2P socket connected ${candidate!!.localSocketAddress} -> ${candidate!!.remoteSocketAddress}")
+                        registerConnection(candidate!!)
+                    }
+                    if (result.isSuccess) return@launch
+                    runCatching { candidate?.close() }
+                    Log.w(TAG, "P2P socket attempt ${attempt + 1} failed: ${result.exceptionOrNull()?.message}")
+                    delay(150L + 100L * attempt.coerceAtMost(5))
                 }
-                if (result.isSuccess) return@launch
-                Log.w(TAG, "P2P socket attempt ${attempt + 1} failed: ${result.exceptionOrNull()?.message}")
-                delay(350L + 250L * attempt.coerceAtMost(5))
             }
             fail("Could not open relay socket")
         }
@@ -1521,6 +1895,16 @@ class WifiDirectTransport(private val context: Context) {
             is WireFrame.ProbeReply -> _probeResults.emit(
                 (System.currentTimeMillis() - frame.sentAtMs).coerceAtLeast(0),
             )
+            is WireFrame.Disconnect -> {
+                Log.i(TAG, "Peer disconnected: ${frame.reason}")
+                source.close()
+            }
+            is WireFrame.ImageChunk -> {
+                _incomingImageChunks.tryEmit(frame.packet)
+                source.enqueue(RescueImageCodec.encodeAckToWire(ImageAckPacket(frame.packet.transferId, frame.packet.chunkIndex, nodeId, frame.packet.senderId)), false)
+            }
+            is WireFrame.ImageAck -> _imageAcks.tryEmit(frame.packet)
+            is WireFrame.LocateControl -> _locateEvents.emit(frame)
         }
     }
 
@@ -1641,6 +2025,8 @@ class WifiDirectTransport(private val context: Context) {
         serviceFallbackJob?.cancel()
         serviceFallbackJob = null
         discoveryCommandInFlight = false
+        autoConnectJob?.cancel()
+        autoConnectJob = null
         connectionJob?.cancel()
         connectionJob = null
         pairingTimeoutJob?.cancel()
@@ -1655,9 +2041,13 @@ class WifiDirectTransport(private val context: Context) {
         peerSessions.clear()
         selectedPeerAddress = null
         selectedPeerName = null
+        _peers.value = emptyList()
         _contacts.value = emptyList()
         serviceVerifiedRescueAddresses.clear()
         groupOwner = false
+        activeGroupNetworkName = null
+        activeGroupOwnerBssid = null
+        lastWifiScanRequestedAtMs = 0L
         _state.value = DirectLinkState(status, detail = detail)
     }
 

@@ -37,6 +37,7 @@ class PhoneSession(private val scope: CoroutineScope, private val send: (RadioMe
         mutable.value = PhoneCall()
     }
     fun mute() {
+        playbackBusy = false
         mutable.value = state.value.copy(muted = !state.value.muted)
         cancelCapture()
         if (!state.value.simultaneous && state.value.myTurn) handOver()
@@ -79,7 +80,10 @@ class PhoneSession(private val scope: CoroutineScope, private val send: (RadioMe
                         myTurn = !isSimul
                     )
                 }
-                "turn" -> if (call.phase == PhonePhase.ACTIVE) mutable.value = call.copy(myTurn = true)
+                "turn" -> if (call.phase == PhonePhase.ACTIVE) {
+                    playbackBusy = false
+                    mutable.value = call.copy(myTurn = true)
+                }
                 "end" -> finish(false)
             }
         }

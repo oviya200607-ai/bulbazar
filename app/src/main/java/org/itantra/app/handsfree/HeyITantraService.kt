@@ -326,12 +326,17 @@ class HeyITantraService : Service() {
             audioRecord = null
             r
         }
+        val capture = captureThread
+        captureThread = null
         runCatching {
             if (recorder?.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                 recorder.stop()
             }
-            recorder?.release()
         }
+        if (capture != null && capture !== Thread.currentThread()) {
+            runCatching { capture.join(250L) }
+        }
+        runCatching { recorder?.release() }
     }
 
     private fun publish(detail: String) {

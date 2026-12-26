@@ -283,7 +283,7 @@ object SemanticCompactCodec {
         "people" to 1, "location" to 2, "severity" to 3,
         "phoneSession" to 4, "phoneAction" to 5, "phoneDuplex" to 6,
         "latitude" to 7, "longitude" to 8, "accuracy" to 9, "locationAt" to 10,
-        "stctsProsody" to 11
+        "stctsProsody" to 11, "battery" to 12, "isLastKnown" to 13
     )
     private val reverseKeyCodes = keyCodes.entries.associate { it.value to it.key }
 

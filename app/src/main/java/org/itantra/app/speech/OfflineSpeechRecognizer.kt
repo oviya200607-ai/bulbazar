@@ -44,8 +44,14 @@ data class OfflineAsrState(
 
 sealed interface AsrEvent {
     data class Segment(val text: String, val transcript: String, val elapsedMs: Long) : AsrEvent
-    data class Final(val text: String, val elapsedMs: Long, val stctsProsody: String? = null, val recordedDurationMs: Int = 0,
-        val callGeneration: Int? = null) : AsrEvent
+    data class Final(
+        val text: String,
+        val elapsedMs: Long,
+        val stctsProsody: String? = null,
+        val recordedDurationMs: Int = 0,
+        val callGeneration: Int? = null,
+        val audioFilePath: String? = null,
+    ) : AsrEvent
     data class Failure(val message: String) : AsrEvent
 }
 
@@ -85,6 +91,10 @@ class OfflineSpeechRecognizer(context: Context, private val experimentalProsody:
     @Volatile private var activeTracker: SpeechEndpointTracker? = null
     @Volatile private var knownNames: List<String> = emptyList()
     @Volatile private var callCapture: ContinuousCallCapture? = null
+    private val streamingDecodeWorker = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "iTantra-streaming-decoder").apply { isDaemon = true }
+    }
+    private val isDecodingStreaming = AtomicBoolean(false)
     fun isCurrentCallResult(generation: Int): Boolean = generation == sessionGeneration && callCapture != null
 
     fun supports(languageCode: String): Boolean = languageCode in supportedLanguages
@@ -151,6 +161,8 @@ class OfflineSpeechRecognizer(context: Context, private val experimentalProsody:
             detail = "Loading offline ${languageName(languageCode)} model",
         )
         when {
+            languageCode == "en" && WhisperTurboEngine.isInstalled(appContext) ->
+                prepareWhisperTurbo(generation, loadStartedAt)
             languageCode == "en" && isVoskAvailable() ->
                 prepareVosk(generation, loadStartedAt)
             languageCode == "en" && isZipformerAvailable() ->
@@ -393,8 +405,36 @@ class OfflineSpeechRecognizer(context: Context, private val experimentalProsody:
                     stream.release()
                 }
             }
-            whisperTurbo != null -> requireNotNull(whisperTurbo).transcribe(samples, knownNames)
-            indicConformer != null -> requireNotNull(indicConformer).transcribe(samples, _state.value.languageCode)
+            whisperTurbo != null && _state.value.languageCode == "en" ->
+                requireNotNull(whisperTurbo).transcribe(samples, knownNames, "en")
+            indicConformer != null -> {
+                val indicText = runCatching {
+                    requireNotNull(indicConformer).transcribe(samples, _state.value.languageCode)
+                }.onFailure {
+                    Log.w(TAG, "IndicConformer failed: ${it.message}", it)
+                }.getOrDefault("")
+
+                if (indicText.isNotBlank()) {
+                    indicText
+                } else if (whisperTurbo != null) {
+                    Log.i(TAG, "IndicConformer returned blank; falling back to Whisper Large-v3-Turbo (${_state.value.languageCode})")
+                    requireNotNull(whisperTurbo).transcribe(samples, knownNames, _state.value.languageCode)
+                } else if (whisperRecognizer != null) {
+                    Log.i(TAG, "IndicConformer returned blank; falling back to Whisper Small (${_state.value.languageCode})")
+                    val active = requireNotNull(whisperRecognizer)
+                    val stream = active.createStream()
+                    try {
+                        stream.acceptWaveform(samples, SAMPLE_RATE)
+                        active.decode(stream)
+                        active.getResult(stream).text.trim()
+                    } finally {
+                        stream.release()
+                    }
+                } else {
+                    transcribeWithOnDemandWhisperSmall(samples, _state.value.languageCode)
+                }
+            }
+            whisperTurbo != null -> requireNotNull(whisperTurbo).transcribe(samples, knownNames, _state.value.languageCode)
             whisperRecognizer != null -> {
                 val active = requireNotNull(whisperRecognizer)
                 val stream = active.createStream()
@@ -403,6 +443,48 @@ class OfflineSpeechRecognizer(context: Context, private val experimentalProsody:
             }
             else -> error("Recognizer unloaded")
         }
+    }
+
+    /** Respects single-engine RAM limit by closing IndicConformer before running bundled Whisper Small fallback. */
+    private fun transcribeWithOnDemandWhisperSmall(samples: FloatArray, languageCode: String): String {
+        Log.i(TAG, "IndicConformer returned blank; switching to bundled Whisper Small fallback ($languageCode)")
+        indicConformer?.close()
+        indicConformer = null
+        System.gc()
+        return runCatching {
+            val base = "sherpa-onnx-whisper-small"
+            val config = OfflineRecognizerConfig(
+                featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
+                modelConfig = OfflineModelConfig(
+                    whisper = OfflineWhisperModelConfig(
+                        encoder = "$base/small-encoder.int8.onnx",
+                        decoder = "$base/small-decoder.int8.onnx",
+                        language = languageCode,
+                        task = "transcribe",
+                        tailPaddings = 25,
+                    ),
+                    tokens = "$base/small-tokens.txt",
+                    numThreads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4),
+                    debug = false,
+                    provider = "cpu",
+                    modelType = "whisper",
+                ),
+                decodingMethod = "greedy_search",
+            )
+            val loaded = OfflineRecognizer(appContext.assets, config)
+            whisperRecognizer = loaded
+            activeEngineLabel = "Whisper Small INT8 fallback"
+            val stream = loaded.createStream()
+            try {
+                stream.acceptWaveform(samples, SAMPLE_RATE)
+                loaded.decode(stream)
+                loaded.getResult(stream).text.trim()
+            } finally {
+                stream.release()
+            }
+        }.onFailure { error ->
+            Log.w(TAG, "Whisper Small on-demand fallback failed ($languageCode): ${error.message}", error)
+        }.getOrDefault("")
     }
 
     @SuppressLint("MissingPermission")
@@ -516,22 +598,34 @@ class OfflineSpeechRecognizer(context: Context, private val experimentalProsody:
                 }
             } else {
                 val currentStream = zipformerStream
-                if (currentStream != null && zipformerRecognizer != null) {
+                val currentRecognizer = zipformerRecognizer
+                if (currentStream != null && currentRecognizer != null) {
                     val floatSamples = FloatArray(count) { i -> samples[i] / 32768f }
                     synchronized(whisperEngineLock) {
-                        val recognizer = zipformerRecognizer
-                        if (recognizer != null && zipformerStream === currentStream) {
+                        if (zipformerStream === currentStream) {
                             currentStream.acceptWaveform(floatSamples, SAMPLE_RATE)
-                            while (recognizer.isReady(currentStream)) {
-                                recognizer.decode(currentStream)
-                            }
-                            if (meterFrame % 4 == 0) {
-                                val partial = formatTranscript(recognizer.getResult(currentStream).text)
-                                if (partial.isNotBlank()) {
-                                    _state.update { current ->
-                                        if (current.status == AsrStatus.LISTENING) current.copy(partialText = partial) else current
+                        }
+                    }
+                    if (isDecodingStreaming.compareAndSet(false, true)) {
+                        streamingDecodeWorker.execute {
+                            try {
+                                synchronized(whisperEngineLock) {
+                                    val stream = zipformerStream
+                                    val recognizer = zipformerRecognizer
+                                    if (stream != null && recognizer != null && stream === currentStream) {
+                                        while (recognizer.isReady(stream)) {
+                                            recognizer.decode(stream)
+                                        }
+                                        val partial = formatTranscript(recognizer.getResult(stream).text)
+                                        if (partial.isNotBlank()) {
+                                            _state.update { current ->
+                                                if (current.status == AsrStatus.LISTENING) current.copy(partialText = partial) else current
+                                            }
+                                        }
                                     }
                                 }
+                            } finally {
+                                isDecodingStreaming.set(false)
                             }
                         }
                     }
@@ -597,6 +691,8 @@ class OfflineSpeechRecognizer(context: Context, private val experimentalProsody:
         val threadToJoin = captureThread
         captureThread = null
         val tracker = activeTracker
+        // Ensure capture thread has cleanly terminated reading from AudioRecord before release
+        runCatching { threadToJoin?.join(800) }
         releaseAudioRecord()
         if (cancel) {
             synchronized(whisperEngineLock) {
@@ -711,14 +807,27 @@ class OfflineSpeechRecognizer(context: Context, private val experimentalProsody:
                 }
 
                 val corrected = SpeechNameCorrector.correct(decodedText, knownNames)
+                Log.i(
+                    TAG,
+                    "decode_finish audioMs=${rawSamples.size * 1_000L / SAMPLE_RATE} " +
+                        "maxRms=${tracker?.maxRms} maxPeak=${tracker?.maxPeak} " +
+                        "transcriptLen=${corrected.text.length} transcript=\"${corrected.text}\"",
+                )
                 BenchmarkTrace.record("stt", rawSamples.size * 1_000L / SAMPLE_RATE,
                     android.os.SystemClock.elapsedRealtime() - benchmarkStarted)
                 val prosody = if (experimentalProsody && _state.value.languageCode == "en") runCatching {
                     java.util.Base64.getEncoder().encodeToString(org.itantra.stcts.SparseProsody.encode(
                         org.itantra.stcts.SparseProsody.extract(rawSamples, SAMPLE_RATE)))
                 }.getOrNull() else null
-                if (generation == sessionGeneration) finishFinal(corrected.text, appliedGain, corrected.corrections, prosody,
-                    (rawSamples.size * 1000L / SAMPLE_RATE).toInt())
+                val wavPath = if (corrected.text.isNotBlank() && audio.isNotEmpty()) saveRecordedWav(audio) else null
+                if (generation == sessionGeneration) finishFinal(
+                    text = corrected.text,
+                    appliedGain = appliedGain,
+                    nameCorrections = corrected.corrections,
+                    prosody = prosody,
+                    recordedDurationMs = (rawSamples.size * 1000L / SAMPLE_RATE).toInt(),
+                    audioFilePath = wavPath,
+                )
             } catch (error: Throwable) {
                 synchronized(whisperEngineLock) {
                     runCatching { voskRecognizer?.close() }
@@ -731,7 +840,42 @@ class OfflineSpeechRecognizer(context: Context, private val experimentalProsody:
         }, "iTantra-whisper-decode").apply { start() }
     }
 
-    private fun finishFinal(text: String, appliedGain: Float = 1f, nameCorrections: Int = 0, prosody: String? = null, recordedDurationMs: Int = 0) {
+    private fun saveRecordedWav(pcmBytes: ByteArray): String? = runCatching {
+        val dir = java.io.File(appContext.cacheDir, "voice_recordings").apply { mkdirs() }
+        val wavFile = java.io.File(dir, "voice_${System.currentTimeMillis()}.wav")
+        val totalDataLen = pcmBytes.size + 36
+        val byteRate = SAMPLE_RATE * 2
+        val header = ByteArray(44).apply {
+            "RIFF".toByteArray().copyInto(this, 0)
+            set(4, (totalDataLen and 0xff).toByte()); set(5, ((totalDataLen shr 8) and 0xff).toByte())
+            set(6, ((totalDataLen shr 16) and 0xff).toByte()); set(7, ((totalDataLen shr 24) and 0xff).toByte())
+            "WAVEfmt ".toByteArray().copyInto(this, 8)
+            set(16, 16); set(20, 1); set(22, 1) // PCM, mono
+            set(24, (SAMPLE_RATE and 0xff).toByte()); set(25, ((SAMPLE_RATE shr 8) and 0xff).toByte())
+            set(26, ((SAMPLE_RATE shr 16) and 0xff).toByte()); set(27, ((SAMPLE_RATE shr 24) and 0xff).toByte())
+            set(28, (byteRate and 0xff).toByte()); set(29, ((byteRate shr 8) and 0xff).toByte())
+            set(30, ((byteRate shr 16) and 0xff).toByte()); set(31, ((byteRate shr 24) and 0xff).toByte())
+            set(32, 2); set(34, 16) // block align = 2, bitsPerSample = 16
+            "data".toByteArray().copyInto(this, 36)
+            val dataLen = pcmBytes.size
+            set(40, (dataLen and 0xff).toByte()); set(41, ((dataLen shr 8) and 0xff).toByte())
+            set(42, ((dataLen shr 16) and 0xff).toByte()); set(43, ((dataLen shr 24) and 0xff).toByte())
+        }
+        java.io.FileOutputStream(wavFile, false).use { out ->
+            out.write(header)
+            out.write(pcmBytes)
+        }
+        wavFile.absolutePath
+    }.getOrNull()
+
+    private fun finishFinal(
+        text: String,
+        appliedGain: Float = 1f,
+        nameCorrections: Int = 0,
+        prosody: String? = null,
+        recordedDurationMs: Int = 0,
+        audioFilePath: String? = null,
+    ) {
         val elapsed = elapsedMs()
         _state.update {
             it.copy(
@@ -752,9 +896,9 @@ class OfflineSpeechRecognizer(context: Context, private val experimentalProsody:
         Log.i(
             TAG,
             "decode_complete elapsedMs=$elapsed textChars=${text.length} appliedGain=$appliedGain " +
-                "nameCorrections=$nameCorrections",
+                "nameCorrections=$nameCorrections wav=${audioFilePath != null}",
         )
-        _events.tryEmit(AsrEvent.Final(text, elapsed, prosody, recordedDurationMs))
+        _events.tryEmit(AsrEvent.Final(text, elapsed, prosody, recordedDurationMs, audioFilePath = audioFilePath))
     }
 
     private fun activeModelReady() = voskModel != null || zipformerRecognizer != null || whisperRecognizer != null || whisperTurbo != null || indicConformer != null
@@ -812,15 +956,16 @@ class OfflineSpeechRecognizer(context: Context, private val experimentalProsody:
     override fun close() {
         loadGeneration++
         releaseAll()
+        runCatching { streamingDecodeWorker.shutdownNow() }
     }
 
     private companion object {
         const val SAMPLE_RATE = 16_000
         const val FRAME_SAMPLES = SAMPLE_RATE / 50
         const val INITIAL_PCM_BYTES = SAMPLE_RATE * 2 * 10
-        const val MINIMUM_AUDIO_SAMPLES = SAMPLE_RATE / 4
-        const val SILENCE_RMS = 35
-        const val SILENCE_PEAK = 120
+        const val MINIMUM_AUDIO_SAMPLES = SAMPLE_RATE / 8
+        const val SILENCE_RMS = 15
+        const val SILENCE_PEAK = 50
         const val TAG = "iTantraASR"
         val languageNames = mapOf(
             "en" to "Indian English",

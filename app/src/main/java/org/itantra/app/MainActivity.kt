@@ -51,13 +51,21 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestMultiplePermissions()
     ) {
         refreshPermissionState(showResult = true)
+        org.itantra.app.transport.RescueLocation.init(this)
         HeyITantraService.restoreIfEnabled(this)
     }
-    private val rescueLocationLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { }
+    private val rescueLocationLauncher = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        org.itantra.app.transport.RescueLocation.init(this)
+        refreshPermissionState(showResult = false)
+    }
 
     private val bluetoothDiscoverableLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result -> viewModel.onBluetoothDiscoverabilityResult(result.resultCode != RESULT_CANCELED) }
+
+    private val bluetoothEnableLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result -> viewModel.onBluetoothEnableResult(result.resultCode == RESULT_OK) }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -114,9 +122,11 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.phoneVisibility(true)
+        viewModel.onAppForegroundChanged(true)
         if (runtimeStarted) {
             startListeningService()
             refreshPermissionState(showResult = false)
+            viewModel.refreshEdgeWifiState()
             viewModel.refreshHandsFreeState()
             HeyITantraService.onAppForeground(this)
         }
@@ -129,6 +139,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         viewModel.phoneVisibility(false)
+        viewModel.onAppForegroundChanged(false)
         HeyITantraService.onAppBackground(this)
         super.onStop()
     }
@@ -159,6 +170,7 @@ class MainActivity : ComponentActivity() {
     private fun prepareRuntime() {
         if (runtimeStarted) return
         runtimeStarted = true
+        viewModel.onOfflinePacksInstalled()
         startListeningService()
         ContextCompat.registerReceiver(
             this,
@@ -168,6 +180,7 @@ class MainActivity : ComponentActivity() {
         )
         handsFreeReceiverRegistered = true
         refreshPermissionState(showResult = false)
+        org.itantra.app.transport.RescueLocation.init(this)
         val locationPrefs = getSharedPreferences("rescue-location-consent", Context.MODE_PRIVATE)
         if (!locationPrefs.getBoolean("asked", false)) {
             locationPrefs.edit().putBoolean("asked", true).apply()
@@ -183,6 +196,23 @@ class MainActivity : ComponentActivity() {
                         if (!WifiDirectAccessibilityService.request(this@MainActivity)) {
                             viewModel.updateHandsFreeDetail("Enable the Wi-Fi Direct helper once, then retry")
                             WifiDirectAccessibilityService.openEnableScreen(this@MainActivity)
+                        }
+                    }
+                    SystemUiRequest.RequestBluetoothEnable -> {
+                        runCatching {
+                            bluetoothEnableLauncher.launch(Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE))
+                        }.onFailure {
+                            viewModel.onBluetoothEnableResult(false)
+                        }
+                    }
+                    SystemUiRequest.OpenWifiSettings -> {
+                        runCatching {
+                            startActivity(Intent(android.provider.Settings.ACTION_WIFI_SETTINGS))
+                        }
+                    }
+                    SystemUiRequest.OpenBatteryOptimizationSettings -> {
+                        runCatching {
+                            startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
                         }
                     }
                 }
@@ -203,6 +233,8 @@ class MainActivity : ComponentActivity() {
             HeyITantraService.ACTION_CAPTURE_COMMAND -> viewModel.beginHandsFreeCommand()
             WifiDirectAccessibilityService.ACTION_WIFI_DIRECT_ASSIST_COMPLETE ->
                 viewModel.onWifiDirectAssistComplete()
+            EdgeAutoLauncher.ACTION_OPEN_EDGE_HUB ->
+                viewModel.openEdgeHubCommunicationScreen()
         }
         if (systemIntent?.action != Intent.ACTION_MAIN) systemIntent?.action = Intent.ACTION_MAIN
     }
@@ -224,7 +256,19 @@ class MainActivity : ComponentActivity() {
                 Manifest.permission.BLUETOOTH_CONNECT,
             ).all { permission -> ContextCompat.checkSelfPermission(this, permission) == android.content.pm.PackageManager.PERMISSION_GRANTED }
         } else nearbyGranted
-        viewModel.updatePermissions(microphoneGranted, nearbyGranted, bluetoothGranted, showResult)
+        val wifiSsidGranted = org.itantra.app.transport.EdgeWifiMonitor.hasWifiSsidPermission(this)
+        val notificationGranted = if (Build.VERSION.SDK_INT >= 33) {
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        } else true
+        viewModel.updatePermissions(
+            microphoneGranted = microphoneGranted,
+            nearbyGranted = nearbyGranted,
+            bluetoothGranted = bluetoothGranted,
+            showResult = showResult,
+            wifiSsidGranted = wifiSsidGranted,
+            notificationGranted = notificationGranted,
+        )
+        viewModel.refreshEdgeWifiState()
     }
 
     private fun requiredPermissions(): Array<String> = buildList {

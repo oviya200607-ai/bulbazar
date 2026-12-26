@@ -23,6 +23,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -58,6 +60,20 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.heightIn
+import android.Manifest
+import android.content.pm.PackageManager
+import android.graphics.BitmapFactory
+import android.net.Uri
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import java.io.File
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -160,7 +176,60 @@ fun ITantraApp(
     var emergencyOpen by remember { mutableStateOf(false) }
     var sourcePickerOpen by remember { mutableStateOf(false) }
     var targetPickerOpen by remember { mutableStateOf(false) }
+    var listeningPickerOpen by remember { mutableStateOf(false) }
     var profileOpen by remember { mutableStateOf(false) }
+
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var capturedPhotoFile by remember { mutableStateOf<File?>(null) }
+    var previewDialogOpen by remember { mutableStateOf(false) }
+    var cameraTempFile by remember { mutableStateOf<File?>(null) }
+
+    val takePictureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicture()
+    ) { success ->
+        if (success && cameraTempFile?.exists() == true) {
+            capturedPhotoFile = cameraTempFile
+            previewDialogOpen = true
+        }
+    }
+
+    val cameraPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { isGranted ->
+        if (isGranted) {
+            runCatching {
+                val tempDir = File(context.cacheDir, "camera").apply { mkdirs() }
+                val file = File(tempDir, "capture_${System.currentTimeMillis()}.jpg")
+                cameraTempFile = file
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                takePictureLauncher.launch(uri)
+            }
+        }
+    }
+
+    val attachFileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.sendAttachment(uri)
+        }
+    }
+
+    val launchCamera: () -> Unit = {
+        val hasCam = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (hasCam) {
+            runCatching {
+                val tempDir = File(context.cacheDir, "camera").apply { mkdirs() }
+                val file = File(tempDir, "capture_${System.currentTimeMillis()}.jpg")
+                cameraTempFile = file
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                takePictureLauncher.launch(uri)
+            }
+        } else {
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+        }
+        Unit
+    }
 
     LaunchedEffect(state.notice, state.phoneCall.phase) {
         if (!org.itantra.app.model.CallNotificationPolicy.showMessageAlerts(state.phoneCall.phase)) {
@@ -226,11 +295,12 @@ fun ITantraApp(
                     ),
                 )
             },
-            topBar = { if (state.screen != AppScreen.CONVERSATION) AppHeader(state, viewModel::toggleDarkMode) },
+            topBar = { if (state.screen != AppScreen.CONVERSATION) AppHeader(state, viewModel::toggleDarkMode, { viewModel.setUiLanguagePickerOpen(true) }, onDisconnect = viewModel::disconnectLink) },
             bottomBar = {
                 if (state.screen != AppScreen.CONVERSATION) {
                     BottomNavigation(
                         selected = state.screen,
+                        uiLanguage = state.uiLanguage,
                         onSelected = viewModel::navigate,
                     )
                 }
@@ -240,7 +310,9 @@ fun ITantraApp(
             AppScreen.RADIO -> RadioScreen(
                 state = state,
                 modifier = Modifier.padding(padding),
+                asrInputLevelFlow = viewModel.asrInputLevel,
                 onSourcePicker = { sourcePickerOpen = true },
+                onListeningPicker = { listeningPickerOpen = true },
                 onTargetPicker = { targetPickerOpen = true },
                 onMode = viewModel::setMode,
                 onDraft = viewModel::updateDraft,
@@ -255,7 +327,13 @@ fun ITantraApp(
                     if (livePeer != null) viewModel.selectContact(livePeer) else viewModel.navigate(AppScreen.CONTACTS)
                 },
                 onReplay = viewModel::replayMessage,
+                onRetranslate = viewModel::retranslateMessage,
                 onCycleSpeed = viewModel::cycleVoicePlaybackSpeed,
+                onOpenMap = viewModel::openOfflineMap,
+                onSendLocation = viewModel::sendLocationMessage,
+                onCapturePhoto = launchCamera,
+                onAttachFile = { attachFileLauncher.launch(arrayOf("*/*")) },
+                onRetryImageSend = viewModel::retryImageSend,
             )
             AppScreen.CONTACTS -> ContactsScreen(
                 state = state,
@@ -267,10 +345,13 @@ fun ITantraApp(
             )
             AppScreen.CONVERSATION -> ConversationScreen(
                 onPhoneCall = viewModel::startPhoneCall,
+                onDisconnect = viewModel::disconnectLink,
+                asrInputLevelFlow = viewModel.asrInputLevel,
                 state = state,
                 modifier = Modifier.padding(padding),
                 onBack = { viewModel.navigate(AppScreen.CONTACTS) },
                 onSourcePicker = { sourcePickerOpen = true },
+                onListeningPicker = { listeningPickerOpen = true },
                 onTargetPicker = { targetPickerOpen = true },
                 onDraft = viewModel::updateDraft,
                 onSend = viewModel::sendDraft,
@@ -278,7 +359,15 @@ fun ITantraApp(
                 onTalkStop = viewModel::stopTalking,
                 onEmergency = { emergencyOpen = true },
                 onReplay = viewModel::replayMessage,
+                onRetranslate = viewModel::retranslateMessage,
                 onCycleSpeed = viewModel::cycleVoicePlaybackSpeed,
+                onOpenMap = viewModel::openOfflineMap,
+                onSendLocation = viewModel::sendLocationMessage,
+                onCapturePhoto = launchCamera,
+                onAttachFile = { attachFileLauncher.launch(arrayOf("*/*")) },
+                onRetryImageSend = viewModel::retryImageSend,
+                onOpenLanguagePicker = { viewModel.setUiLanguagePickerOpen(true) },
+                onToggleLocate = viewModel::toggleLocateSession,
             )
             AppScreen.LINK -> LinkScreen(
                 state = state,
@@ -300,6 +389,15 @@ fun ITantraApp(
                 onDisconnect = viewModel::disconnectLink,
                 onWifiDirectAssist = viewModel::requestWifiDirectCompatibilityAssist,
                 requestPermissions = requestPermissions,
+                onToggleLocate = viewModel::toggleLocateSession,
+                onReconnectHub = viewModel::reconnectHub,
+                onOpenWifiSettings = viewModel::openWifiSettings,
+                onToggleEmergencyReady = viewModel::setEmergencyReadyEnabled,
+                onOpenBatterySettings = viewModel::openBatteryOptimizationSettings,
+                onSaveHubEndpoint = viewModel::updateHubEndpointConfig,
+                onSaveHubRole = viewModel::updateHubRoleConfig,
+                onClearTrustedHubs = viewModel::clearTrustedHubs,
+                onOpenRescueChat = viewModel::openEdgeHubCommunicationScreen,
             )
             AppScreen.METRICS -> MetricsScreen(
                 state = state,
@@ -316,16 +414,24 @@ fun ITantraApp(
     if (state.phoneCall.phase != org.itantra.app.model.PhonePhase.IDLE) {
         PhoneCallScreen(state, viewModel::acceptPhoneCall, viewModel::mutePhoneCall, viewModel::endPhoneCall,
             onToggleSpeaker = viewModel::toggleSpeakerphone,
-            onSourceLanguage = { sourcePickerOpen = true }, onTargetLanguage = { targetPickerOpen = true })
+            onSourceLanguage = { sourcePickerOpen = true },
+            onTargetLanguage = { targetPickerOpen = true },
+            onListeningLanguage = { listeningPickerOpen = true })
     }
     if (sourcePickerOpen) LanguageDialog(
-        title = "I am speaking",
+        title = "My preferred language (Speak & Type)",
         selected = state.sourceLanguage,
         onDismiss = { sourcePickerOpen = false },
         onSelect = { viewModel.setSourceLanguage(it); sourcePickerOpen = false },
     )
+    if (listeningPickerOpen) LanguageDialog(
+        title = "My listening language (Hear & Read)",
+        selected = state.listeningLanguage,
+        onDismiss = { listeningPickerOpen = false },
+        onSelect = { viewModel.setListeningLanguage(it); listeningPickerOpen = false },
+    )
     if (targetPickerOpen) LanguageDialog(
-        title = "Receiver will hear",
+        title = "Translate sent message for peer",
         selected = state.targetLanguage,
         onDismiss = { targetPickerOpen = false },
         onSelect = { viewModel.setTargetLanguage(it); targetPickerOpen = false },
@@ -333,6 +439,8 @@ fun ITantraApp(
     if (emergencyOpen) EmergencyDialog(
         onDismiss = { emergencyOpen = false },
         onSend = { viewModel.sendEmergency(it); emergencyOpen = false },
+        onSendCustom = { viewModel.sendCustomEmergency(it); emergencyOpen = false },
+        uiLanguage = state.uiLanguage,
     )
     if (profileOpen) ProfileDialog(
         currentName = state.profileName,
@@ -340,6 +448,43 @@ fun ITantraApp(
         onDismiss = { profileOpen = false },
         onSave = { name, language -> viewModel.updateProfile(name, language); profileOpen = false },
     )
+    if (state.offlineMapOpen) {
+        org.itantra.app.ui.map.OfflineMapDialog(
+            senderLocation = state.selectedSosLocation,
+            receiverLocation = state.receiverLocation,
+            senderBattery = state.selectedSosBattery,
+            senderName = state.selectedSosSenderName,
+            onDismiss = viewModel::closeOfflineMap,
+            onRefreshReceiverLocation = viewModel::refreshReceiverLocation,
+            uiLanguage = state.uiLanguage,
+        )
+    }
+    if (previewDialogOpen && capturedPhotoFile != null) {
+        CameraPreviewDialog(
+            photoFile = capturedPhotoFile,
+            onDismiss = {
+                previewDialogOpen = false
+                capturedPhotoFile = null
+            },
+            onRetake = {
+                previewDialogOpen = false
+                capturedPhotoFile = null
+                launchCamera()
+            },
+            onSend = { file, caption ->
+                previewDialogOpen = false
+                capturedPhotoFile = null
+                viewModel.sendImage(file, caption)
+            }
+        )
+    }
+    if (state.uiLanguagePickerOpen) {
+        UiLanguageDialog(
+            currentLanguageCode = state.uiLanguage,
+            onSelectLanguage = viewModel::setUiLanguage,
+            onDismiss = { viewModel.setUiLanguagePickerOpen(false) }
+        )
+    }
 
 }
 
@@ -349,6 +494,7 @@ private fun ConversationScreen(
     modifier: Modifier,
     onBack: () -> Unit,
     onSourcePicker: () -> Unit,
+    onListeningPicker: () -> Unit,
     onTargetPicker: () -> Unit,
     onDraft: (String) -> Unit,
     onSend: () -> Unit,
@@ -357,14 +503,26 @@ private fun ConversationScreen(
     onEmergency: () -> Unit,
     onPhoneCall: () -> Unit,
     onReplay: (RadioMessage) -> Unit = {},
+    onRetranslate: (RadioMessage) -> Unit = {},
     onCycleSpeed: () -> Unit = {},
+    onOpenMap: (senderLoc: org.itantra.app.transport.EnhancedLocation?, battery: Int?, senderName: String) -> Unit = { _, _, _ -> },
+    onSendLocation: () -> Unit = {},
+    onCapturePhoto: () -> Unit = {},
+    onAttachFile: () -> Unit = {},
+    onRetryImageSend: (String) -> Unit = {},
+    onOpenLanguagePicker: () -> Unit = {},
+    onToggleLocate: () -> Unit = {},
+    onDisconnect: () -> Unit = {},
+    asrInputLevelFlow: kotlinx.coroutines.flow.StateFlow<Float>? = null,
 ) {
     BackHandler(onBack = onBack)
     val screenFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) { screenFocus.requestFocus() }
     val contactId = state.selectedContactId
+    val selectedConversationId = state.contacts.firstOrNull { it.id == contactId }?.conversationId
     val contactOnline = state.linkKind == LinkKind.LORA || (contactId != null && contactId in state.onlineContactIds)
-    val messages = state.messages.conversationWith(contactId, state.selectedContactName)
+    val messages = state.messages.conversationWith(contactId, conversationId = selectedConversationId)
+    val effectiveUiLang = state.uiLanguage
     var languagesExpanded by remember { mutableStateOf(false) }
     Column(modifier.fillMaxSize().imePadding().focusRequester(screenFocus).focusable().padding(horizontal = 10.dp)) {
         LiquidGlassCard(
@@ -381,16 +539,16 @@ private fun ConversationScreen(
                     shape = CircleShape,
                     color = Color(0xF0FFFFFF),
                     border = BorderStroke(1.dp, Color(0x200F172A)),
-                    modifier = Modifier.size(38.dp),
+                    modifier = Modifier.size(36.dp),
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Text("‹", color = Mist, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                     }
                 }
-                Spacer(Modifier.width(10.dp))
+                Spacer(Modifier.width(8.dp))
                 Box(
                     Modifier
-                        .size(38.dp)
+                        .size(36.dp)
                         .clip(CircleShape)
                         .background(Color(0xFFE2E8F0))
                         .border(BorderStroke(1.dp, Color(0x200F172A)), CircleShape),
@@ -398,30 +556,80 @@ private fun ConversationScreen(
                 ) {
                     Text(state.selectedContactName.take(1).uppercase(), color = Mist, fontWeight = FontWeight.Bold)
                 }
-                Spacer(Modifier.width(10.dp))
+                Spacer(Modifier.width(8.dp))
+                val isHubWifi = state.linkKind == LinkKind.HUB_WIFI
+                val isVictimHubChat = isHubWifi && state.hubSettings.hubRole == org.itantra.app.transport.HubDeviceRole.VICTIM
+                val hubUiStatus = state.hubConnectionState.uiConnectionStatus
+                val hubStatusBg = when (hubUiStatus) {
+                    org.itantra.app.transport.HubUiConnectionStatus.CONNECTED -> Color(0xFF047857)
+                    org.itantra.app.transport.HubUiConnectionStatus.CONNECTING -> Color(0xFFB45309)
+                    org.itantra.app.transport.HubUiConnectionStatus.HUB_UNAVAILABLE -> Color(0xFFB91C1C)
+                    org.itantra.app.transport.HubUiConnectionStatus.DISCONNECTED -> Color(0xFFF1F5F9)
+                }
+                val hubStatusFg = if (hubUiStatus == org.itantra.app.transport.HubUiConnectionStatus.DISCONNECTED) Muted else Color.White
                 Column(Modifier.weight(1f)) {
                     Text(
-                        state.selectedContactName,
+                        if (isVictimHubChat) "iTantra Edge · ${state.selectedContactName}" else state.selectedContactName,
                         color = Mist,
-                        fontSize = 16.sp,
+                        fontSize = 15.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                     Spacer(Modifier.height(2.dp))
-                    Surface(
-                        shape = RoundedCornerShape(6.dp),
-                        color = if (state.appHandshakeComplete && contactOnline) Color(0xFF0F172A) else Color(0xFFF1F5F9),
-                        border = BorderStroke(1.dp, if (state.appHandshakeComplete && contactOnline) Color(0xFF0F172A) else GlassBorder),
-                    ) {
-                        Text(
-                            if (state.appHandshakeComplete && contactOnline) "ONLINE · PRIVATE CHAT" else "OFFLINE",
-                            color = if (state.appHandshakeComplete && contactOnline) Color.White else Muted,
-                            fontSize = 7.sp,
-                            fontWeight = FontWeight.Black,
-                            letterSpacing = 0.4.sp,
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
-                        )
+                    if (isHubWifi) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = hubStatusBg,
+                                border = BorderStroke(1.dp, if (hubUiStatus == org.itantra.app.transport.HubUiConnectionStatus.DISCONNECTED) GlassBorder else hubStatusBg),
+                            ) {
+                                Text(
+                                    hubUiStatus.label,
+                                    color = hubStatusFg,
+                                    fontSize = 8.sp,
+                                    fontWeight = FontWeight.Black,
+                                    letterSpacing = 0.4.sp,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                            Text(
+                                when (hubUiStatus) {
+                                    org.itantra.app.transport.HubUiConnectionStatus.CONNECTED ->
+                                        "${state.hubConnectionState.wifiSsid ?: org.itantra.app.transport.EdgeHubConfig.HARDWARE_AP_SSID} · UNO Q Ready"
+                                    org.itantra.app.transport.HubUiConnectionStatus.CONNECTING ->
+                                        "${state.hubConnectionState.wifiSsid ?: org.itantra.app.transport.EdgeHubConfig.HARDWARE_AP_SSID} · Registering…"
+                                    org.itantra.app.transport.HubUiConnectionStatus.HUB_UNAVAILABLE ->
+                                        "${state.hubConnectionState.wifiSsid ?: org.itantra.app.transport.EdgeHubConfig.HARDWARE_AP_SSID} · Hub API unreachable"
+                                    org.itantra.app.transport.HubUiConnectionStatus.DISCONNECTED ->
+                                        "Connect to ${org.itantra.app.transport.EdgeHubConfig.HARDWARE_AP_SSID} Wi-Fi"
+                                },
+                                color = Muted,
+                                fontSize = 9.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    } else {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = if (state.appHandshakeComplete && contactOnline) Color(0xFF0F172A) else Color(0xFFF1F5F9),
+                            border = BorderStroke(1.dp, if (state.appHandshakeComplete && contactOnline) Color(0xFF0F172A) else GlassBorder),
+                        ) {
+                            Text(
+                                if (state.appHandshakeComplete && contactOnline) UiStrings.get(UiStrings.ONLINE_PRIVATE_CHAT, effectiveUiLang) else UiStrings.get(UiStrings.OFFLINE, effectiveUiLang),
+                                color = if (state.appHandshakeComplete && contactOnline) Color.White else Muted,
+                                fontSize = 7.sp,
+                                fontWeight = FontWeight.Black,
+                                letterSpacing = 0.4.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            )
+                        }
                     }
                 }
                 Spacer(Modifier.width(6.dp))
@@ -432,27 +640,45 @@ private fun ConversationScreen(
                     border = BorderStroke(1.dp, Aqua.copy(alpha = 0.35f)),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("⚡ ${state.voicePlaybackSpeed}x", color = Aqua, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                        Text("⚡ ${state.voicePlaybackSpeed}x", color = Aqua, fontWeight = FontWeight.Bold, fontSize = 10.sp, maxLines = 1)
                     }
                 }
-                Spacer(Modifier.width(6.dp))
-                Surface(
-                    onClick = onPhoneCall,
-                    enabled = contactOnline && state.phoneCall.phase == org.itantra.app.model.PhonePhase.IDLE,
-                    shape = RoundedCornerShape(12.dp),
-                    color = if (contactOnline) Color(0xFF0F172A) else Color(0x100F172A),
-                    border = BorderStroke(1.dp, if (contactOnline) Color(0xFF0F172A) else GlassBorder),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                if (!isVictimHubChat) {
+                    Spacer(Modifier.width(6.dp))
+                    Surface(
+                        onClick = onPhoneCall,
+                        enabled = contactOnline && state.phoneCall.phase == org.itantra.app.model.PhonePhase.IDLE,
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (contactOnline) Color(0xFF0F172A) else Color(0x100F172A),
+                        border = BorderStroke(1.dp, if (contactOnline) Color(0xFF0F172A) else GlassBorder),
                     ) {
-                        PhoneHandsetIcon(if (contactOnline) Color.White else Muted, Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("Call", color = if (contactOnline) Color.White else Muted, fontWeight = FontWeight.Bold, fontSize = 11.sp)
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            PhoneHandsetIcon(if (contactOnline) Color.White else Muted, Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(UiStrings.get(UiStrings.CALL, effectiveUiLang), color = if (contactOnline) Color.White else Muted, fontWeight = FontWeight.Bold, fontSize = 11.sp, maxLines = 1)
+                        }
+                    }
+                }
+                if (state.appHandshakeComplete || state.wifiGroupFormed) {
+                    Spacer(Modifier.width(6.dp))
+                    Surface(
+                        onClick = onDisconnect,
+                        shape = RoundedCornerShape(12.dp),
+                        color = AlertGlass,
+                        border = BorderStroke(1.dp, AlertGlassBorder),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text("DISCONNECT", color = Alert, fontWeight = FontWeight.Bold, fontSize = 10.sp, maxLines = 1)
+                        }
                     }
                 }
             }
@@ -469,8 +695,17 @@ private fun ConversationScreen(
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                Surface(
+                    onClick = onOpenLanguagePicker,
+                    shape = RoundedCornerShape(8.dp),
+                    color = Aqua.copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, Aqua.copy(alpha = 0.35f)),
+                    modifier = Modifier.padding(end = 8.dp)
+                ) {
+                    Text("🌐", fontSize = 12.sp, modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp))
+                }
                 Text(
-                    "${state.sourceLanguage.englishName} → ${state.targetLanguage.englishName}",
+                    "My preferred: ${state.sourceLanguage.englishName}  ·  Hearing in: ${state.listeningLanguage.englishName}",
                     color = Mist,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -486,37 +721,77 @@ private fun ConversationScreen(
                 border = BorderStroke(1.dp, GlassBorder),
                 modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
             ) {
-                Row(
-                    Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                ) {
-                    TextButton(onClick = onSourcePicker, modifier = Modifier.weight(1f)) { Text(state.sourceLanguage.englishName, color = Mist, fontSize = 12.sp) }
-                    Text("→", color = Muted)
-                    TextButton(onClick = onTargetPicker, modifier = Modifier.weight(1f)) { Text(state.targetLanguage.englishName, color = Mist, fontSize = 12.sp) }
+                Column(Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                    ) {
+                        TextButton(onClick = onSourcePicker, modifier = Modifier.weight(1f)) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text("MY PREFERRED (SPEAK / TYPE)", color = Muted, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                                Text(state.sourceLanguage.englishName, color = Mist, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        Text("⇄", color = Muted)
+                        TextButton(onClick = onListeningPicker, modifier = Modifier.weight(1f)) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text("MY LISTENING (HEAR / READ)", color = Aqua, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                                Text(state.listeningLanguage.englishName, color = Aqua, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                    ModelMissingWarningBanner(state)
                 }
             }
+        }
+        if (!languagesExpanded && (state.missingTtsModelWarning != null || state.missingTranslationPacks.isNotEmpty())) {
+            Spacer(Modifier.height(6.dp))
+            ModelMissingWarningBanner(state)
+        }
+        val isVictimHub = state.linkKind == LinkKind.HUB_WIFI && state.hubSettings.hubRole == org.itantra.app.transport.HubDeviceRole.VICTIM
+        if (!isVictimHub) {
+            Spacer(Modifier.height(8.dp))
+            LocateDeviceButton(
+                locateActive = state.locateActive,
+                proximityLevel = state.locateProximityLevel,
+                connected = state.appHandshakeComplete && contactOnline,
+                onToggleLocate = onToggleLocate,
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
         Spacer(Modifier.height(8.dp))
         if (messages.isEmpty()) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("Private conversation ready", color = Mist, fontWeight = FontWeight.SemiBold)
+                    Text(UiStrings.get(UiStrings.EMPTY_CONVERSATION_TITLE, effectiveUiLang), color = Mist, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(5.dp))
-                    Text("Text and voice transcripts for this contact appear here.", color = Muted, fontSize = 10.sp)
+                    Text(UiStrings.get(UiStrings.EMPTY_CONVERSATION_SUB, effectiveUiLang), color = Muted, fontSize = 10.sp)
                 }
             }
         } else {
-            MessageTimeline(messages, Modifier.weight(1f), onReplay = onReplay, playbackSpeed = state.voicePlaybackSpeed, onCycleSpeed = onCycleSpeed)
+            MessageTimeline(
+                messages = messages,
+                modifier = Modifier.weight(1f),
+                onReplay = onReplay,
+                onRetranslate = onRetranslate,
+                playbackSpeed = state.voicePlaybackSpeed,
+                onCycleSpeed = onCycleSpeed,
+                onOpenMap = onOpenMap,
+                receiverLocation = state.receiverLocation,
+                onRetryImageSend = onRetryImageSend,
+                uiLanguage = effectiveUiLang,
+                listeningLanguage = state.listeningLanguage.code,
+                verificationMap = state.verificationMap,
+            )
         }
         AnimatedVisibility(state.isHoldingToTalk) { ListeningStrip(state.partialTranscript) }
-        Composer(state, onDraft, onSend, onTalkStart, onTalkStop, onEmergency)
+        Composer(state, onDraft, onSend, onTalkStart, onTalkStop, onEmergency, onSendLocation, onCapturePhoto, onAttachFile = onAttachFile, uiLanguage = effectiveUiLang, asrInputLevelFlow = asrInputLevelFlow)
         Spacer(Modifier.height(8.dp))
     }
 }
 
 @Composable
-private fun AppHeader(state: AppUiState, onToggleDarkMode: () -> Unit) {
+private fun AppHeader(state: AppUiState, onToggleDarkMode: () -> Unit, onOpenLanguagePicker: () -> Unit, onDisconnect: () -> Unit = {}) {
     val compact = LocalConfiguration.current.screenHeightDp < 700
     val isConnected = state.linkStatus == LinkStatus.CONNECTED
     val isDark = IsDarkTheme
@@ -576,7 +851,7 @@ private fun AppHeader(state: AppUiState, onToggleDarkMode: () -> Unit) {
             }
             if (!compact) {
                 Text(
-                    "VOICE BEYOND NETWORKS",
+                    UiStrings.get(UiStrings.APP_TAGLINE, state.uiLanguage),
                     color = Muted,
                     fontSize = 8.sp,
                     letterSpacing = 1.6.sp,
@@ -591,7 +866,7 @@ private fun AppHeader(state: AppUiState, onToggleDarkMode: () -> Unit) {
                 shape = CircleShape,
                 color = Color(0x2022C55E),
                 border = BorderStroke(1.dp, Color(0x6022C55E)),
-                modifier = Modifier.padding(end = 8.dp),
+                modifier = Modifier.padding(end = 6.dp),
             ) {
                 Row(
                     Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
@@ -600,7 +875,7 @@ private fun AppHeader(state: AppUiState, onToggleDarkMode: () -> Unit) {
                     Box(Modifier.size(6.dp).clip(CircleShape).background(Color(0xFF22C55E)))
                     Spacer(Modifier.width(5.dp))
                     Text(
-                        "LIVE",
+                        UiStrings.get(UiStrings.LIVE, state.uiLanguage),
                         color = Color(0xFF22C55E),
                         fontSize = 8.sp,
                         fontWeight = FontWeight.Black,
@@ -609,6 +884,46 @@ private fun AppHeader(state: AppUiState, onToggleDarkMode: () -> Unit) {
                 }
             }
         }
+
+        if (isConnected || state.wifiGroupFormed) {
+            Surface(
+                onClick = onDisconnect,
+                shape = RoundedCornerShape(8.dp),
+                color = AlertGlass,
+                border = BorderStroke(1.dp, AlertGlassBorder),
+                modifier = Modifier.padding(end = 6.dp),
+            ) {
+                Row(
+                    Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.size(5.dp).clip(CircleShape).background(Alert))
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        "DISCONNECT",
+                        color = Alert,
+                        fontSize = 8.sp,
+                        fontWeight = FontWeight.Black,
+                        letterSpacing = 0.5.sp,
+                    )
+                }
+            }
+        }
+
+        // Multilingual UI Globe Button
+        Surface(
+            onClick = onOpenLanguagePicker,
+            shape = CircleShape,
+            color = ChipBg,
+            border = BorderStroke(1.dp, GlassBorder),
+            modifier = Modifier.size(36.dp),
+        ) {
+            Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                Text("🌐", fontSize = 16.sp)
+            }
+        }
+
+        Spacer(Modifier.width(8.dp))
 
         // Dark / Light Theme quick toggle button
         Surface(
@@ -664,6 +979,7 @@ private fun RadioScreen(
     state: AppUiState,
     modifier: Modifier,
     onSourcePicker: () -> Unit,
+    onListeningPicker: () -> Unit,
     onTargetPicker: () -> Unit,
     onMode: (ConversationMode) -> Unit,
     onDraft: (String) -> Unit,
@@ -675,7 +991,14 @@ private fun RadioScreen(
     onOpenLink: () -> Unit,
     onOpenContacts: () -> Unit,
     onReplay: (RadioMessage) -> Unit = {},
+    onRetranslate: (RadioMessage) -> Unit = {},
     onCycleSpeed: () -> Unit = {},
+    onOpenMap: (senderLoc: org.itantra.app.transport.EnhancedLocation?, battery: Int?, senderName: String) -> Unit = { _, _, _ -> },
+    onSendLocation: () -> Unit = {},
+    onCapturePhoto: () -> Unit = {},
+    onAttachFile: () -> Unit = {},
+    onRetryImageSend: (String) -> Unit = {},
+    asrInputLevelFlow: kotlinx.coroutines.flow.StateFlow<Float>? = null,
 ) {
     val compact = LocalConfiguration.current.screenHeightDp < 700
     val screenFocus = remember { FocusRequester() }
@@ -701,16 +1024,20 @@ private fun RadioScreen(
             item(key = "recipient") { RecipientBanner(state, onOpenContacts, onPhoneCall) }
             item(key = "language") {
                 Column {
-                    LanguageRoute(state.sourceLanguage, state.targetLanguage, onSourcePicker, onTargetPicker)
-                    if (state.sourceLanguage.code != state.targetLanguage.code) {
-                        Text(
-                            "Receiver translates locally. Safety meaning uses verified templates; ordinary speech uses the offline translation pack when installed.",
-                            color = Muted,
-                            fontSize = 9.sp,
-                            lineHeight = 13.sp,
-                            modifier = Modifier.padding(top = 6.dp, start = 4.dp, end = 4.dp),
-                        )
-                    }
+                    LanguageRoute(
+                        source = state.sourceLanguage,
+                        listening = state.listeningLanguage,
+                        onSource = onSourcePicker,
+                        onListening = onListeningPicker,
+                    )
+                    ModelMissingWarningBanner(state)
+                    Text(
+                        "Independent preferences: you speak & compose in ${state.sourceLanguage.englishName}, and receive & hear all incoming messages, SOS, and locations in ${state.listeningLanguage.englishName}.",
+                        color = Muted,
+                        fontSize = 9.sp,
+                        lineHeight = 13.sp,
+                        modifier = Modifier.padding(top = 6.dp, start = 4.dp, end = 4.dp),
+                    )
                 }
             }
             item(key = "mode") {
@@ -722,7 +1049,7 @@ private fun RadioScreen(
                         intent = semantic.intent,
                         confidence = semantic.confidence,
                         compactBytes = semantic.compactBytes,
-                        preview = SemanticEngine.reconstruct(semantic, state.targetLanguage.code, state.draft),
+                        preview = SemanticEngine.reconstruct(semantic, state.sourceLanguage.code, state.draft),
                         safetyFlags = semantic.safetyFlags,
                     )
                 }
@@ -736,14 +1063,21 @@ private fun RadioScreen(
                     MessageBubble(
                         message = message,
                         onReplay = onReplay,
+                        onRetranslate = onRetranslate,
                         playbackSpeed = state.voicePlaybackSpeed,
                         onCycleSpeed = onCycleSpeed,
+                        onOpenMap = onOpenMap,
+                        receiverLocation = state.receiverLocation,
+                        onRetryImageSend = onRetryImageSend,
+                        uiLanguage = state.uiLanguage,
+                        listeningLanguage = state.listeningLanguage.code,
+                        verification = state.verificationMap[message.id],
                     )
                 }
             }
         }
         AnimatedVisibility(state.isHoldingToTalk) { ListeningStrip(state.partialTranscript) }
-        Composer(state, onDraft, onSend, onTalkStart, onTalkStop, onEmergency)
+        Composer(state, onDraft, onSend, onTalkStart, onTalkStop, onEmergency, onSendLocation, onCapturePhoto, onAttachFile = onAttachFile, uiLanguage = state.uiLanguage, asrInputLevelFlow = asrInputLevelFlow)
     }
 }
 
@@ -752,6 +1086,7 @@ private fun RecipientBanner(state: AppUiState, onOpenContacts: () -> Unit, onPho
     val privateRecipient = state.selectedContactId != null
     val livePeer = state.contacts.firstOrNull { it.connected }
     val canCall = state.linkStatus == LinkStatus.CONNECTED && state.phoneCall.phase == org.itantra.app.model.PhonePhase.IDLE
+    val bannerLang = state.uiLanguage
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         LiquidGlassCard(
             onClick = onOpenContacts,
@@ -765,7 +1100,7 @@ private fun RecipientBanner(state: AppUiState, onOpenContacts: () -> Unit, onPho
             ) {
                 Text("TO", color = Muted, fontSize = 9.sp, fontWeight = FontWeight.Black, letterSpacing = 1.sp)
                 Spacer(Modifier.width(10.dp))
-                Text(state.selectedContactName, color = Mist, fontSize = 13.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                Text(state.selectedContactName, color = Mist, fontSize = 13.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 if (onPhoneCall != null && canCall) {
                     Surface(
                         onClick = onPhoneCall,
@@ -780,7 +1115,7 @@ private fun RecipientBanner(state: AppUiState, onOpenContacts: () -> Unit, onPho
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             PhoneHandsetIcon(Color.White, Modifier.size(12.dp))
-                            Text("CALL", color = Color.White, fontSize = 8.sp, fontWeight = FontWeight.Black)
+                            Text(UiStrings.get(UiStrings.CALL, bannerLang).uppercase(), color = Color.White, fontSize = 8.sp, fontWeight = FontWeight.Black, maxLines = 1, softWrap = false)
                         }
                     }
                 }
@@ -790,11 +1125,17 @@ private fun RecipientBanner(state: AppUiState, onOpenContacts: () -> Unit, onPho
                     border = BorderStroke(1.dp, Color(0xFF0F172A)),
                 ) {
                     Text(
-                        if (privateRecipient) "E2E SEALED" else "GROUP",
+                        when {
+                            state.linkKind == LinkKind.HUB_WIFI && !state.hubSettings.preferLegacyTcp -> "UNO Q HTTP"
+                            privateRecipient -> "E2E SEALED"
+                            else -> "GROUP"
+                        },
                         color = Color.White,
                         fontSize = 7.sp,
                         fontWeight = FontWeight.Black,
                         letterSpacing = 0.5.sp,
+                        maxLines = 1,
+                        softWrap = false,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
                     )
                 }
@@ -873,9 +1214,22 @@ private fun SemanticInsightCard(
 
 @Composable
 private fun ConnectionBanner(state: AppUiState, onOpenLink: () -> Unit, compact: Boolean, modifier: Modifier = Modifier) {
+    val hub = state.hubConnectionState
+    val isHub = state.linkKind == LinkKind.HUB_WIFI || hub.wifiConnected && hub.ssidState == org.itantra.app.transport.EdgeSsidState.ITANTRA_EDGE
     val connected = state.linkStatus == LinkStatus.CONNECTED
-    val color = if (connected) Color(0xFF0F172A) else Muted
-    val peerCount = state.connectedPeers.coerceAtLeast(1)
+    val color = when {
+        isHub && hub.isReady -> Color(0xFF047857)
+        connected -> Color(0xFF0F172A)
+        isHub -> Color(0xFFB45309)
+        else -> Muted
+    }
+    val peerCount = state.connectedPeers.coerceAtLeast(if (connected) 1 else 0)
+    val headline = when {
+        isHub && hub.isReady -> "UNO Q HUB READY · ${hub.wifiSsid ?: "iTantra Edge"}"
+        isHub && hub.isWifiOnlyNotReady -> "EDGE WI-FI ATTACHED · ${hub.phase.name}"
+        connected -> "LINK ACTIVE"
+        else -> "LINK NOT ESTABLISHED"
+    }
     val pulseTransition = rememberInfiniteTransition(label = "linkPulse")
     val pulse by pulseTransition.animateFloat(
         initialValue = .45f,
@@ -893,8 +1247,9 @@ private fun ConnectionBanner(state: AppUiState, onOpenLink: () -> Unit, compact:
             Box(Modifier.size(9.dp).alpha(if (connected || state.linkStatus == LinkStatus.SEARCHING) pulse else 1f).clip(CircleShape).background(color))
             Spacer(Modifier.width(11.dp))
             Column(Modifier.weight(1f)) {
-                Text(if (connected) "LINK ACTIVE" else "LINK NOT ESTABLISHED", color = Mist, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = .8.sp)
+                Text(headline, color = Mist, fontWeight = FontWeight.Bold, fontSize = 10.sp, letterSpacing = .8.sp)
                 if (!compact && connected) Text("$peerCount peer${if (peerCount == 1) "" else "s"} connected", color = Muted, fontSize = 9.sp)
+                else if (!compact && isHub) Text(hub.detail, color = Muted, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
             Surface(
                 shape = RoundedCornerShape(8.dp),
@@ -902,6 +1257,127 @@ private fun ConnectionBanner(state: AppUiState, onOpenLink: () -> Unit, compact:
                 border = BorderStroke(1.dp, Color(0xFF0F172A)),
             ) {
                 Text(if (connected) "VIEW" else "CONFIGURE", color = Color.White, fontSize = 8.sp, fontWeight = FontWeight.Black, letterSpacing = 0.5.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+            }
+        }
+    }
+}
+
+@Composable
+fun LocateDeviceButton(
+    locateActive: Boolean,
+    proximityLevel: org.itantra.app.locate.ProximityLevel,
+    connected: Boolean,
+    onToggleLocate: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val isDark = IsDarkTheme
+    val transition = rememberInfiniteTransition(label = "locatePulse")
+    val pulseAlpha by transition.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(if (proximityLevel == org.itantra.app.locate.ProximityLevel.VERY_NEAR) 350 else 750, easing = LinearEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "pulseAlpha"
+    )
+
+    Surface(
+        onClick = onToggleLocate,
+        enabled = connected,
+        shape = RoundedCornerShape(16.dp),
+        color = if (!connected) {
+            Color(0x080F172A)
+        } else if (locateActive) {
+            Alert.copy(alpha = if (isDark) 0.18f else 0.12f)
+        } else {
+            ChipBg
+        },
+        border = BorderStroke(
+            1.dp,
+            if (!connected) GlassBorder
+            else if (locateActive) Alert.copy(alpha = 0.6f)
+            else GlassBorder
+        ),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(30.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (!connected) Color(0x120F172A)
+                        else if (locateActive) Alert.copy(alpha = 0.22f)
+                        else Aqua.copy(alpha = 0.12f)
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "📍",
+                    fontSize = 15.sp,
+                    modifier = Modifier.alpha(if (locateActive) pulseAlpha else if (connected) 1f else 0.45f)
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = if (!connected) {
+                        "📍 Locate this Device"
+                    } else if (locateActive) {
+                        "📍 Stop Locating"
+                    } else {
+                        "📍 Locate this Device"
+                    },
+                    color = if (!connected) Muted else if (locateActive) Alert else Mist,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 13.sp,
+                )
+                Text(
+                    text = if (!connected) {
+                        "Connect a device to locate it"
+                    } else if (locateActive) {
+                        val soundMode = if (proximityLevel.isFarHorn) "Warning Horn" else "Near Ping"
+                        "Locate active · ${proximityLevel.label} ($soundMode)"
+                    } else {
+                        "Tap for near ping / far warning horn on both phones"
+                    },
+                    color = if (locateActive) Alert.copy(alpha = 0.85f) else Muted,
+                    fontSize = 10.sp,
+                )
+            }
+            if (connected && locateActive) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = Alert.copy(alpha = 0.25f),
+                    border = BorderStroke(1.dp, Alert.copy(alpha = 0.5f))
+                ) {
+                    Text(
+                        text = proximityLevel.label,
+                        color = Alert,
+                        fontWeight = FontWeight.Black,
+                        fontSize = 8.sp,
+                        letterSpacing = 0.5.sp,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                    )
+                }
+            } else if (connected) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = Color(0xFF0F172A),
+                ) {
+                    Text(
+                        text = "START",
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 8.sp,
+                        letterSpacing = 0.5.sp,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                    )
+                }
             }
         }
     }
@@ -924,38 +1400,90 @@ private fun RadioEmptyState(state: AppUiState, modifier: Modifier) {
 }
 
 @Composable
-private fun LanguageRoute(source: LanguageOption, target: LanguageOption, onSource: () -> Unit, onTarget: () -> Unit) {
+private fun LanguageRoute(
+    source: LanguageOption,
+    listening: LanguageOption,
+    onSource: () -> Unit,
+    onListening: () -> Unit,
+) {
     LiquidGlassCard(
         shape = RoundedCornerShape(18.dp),
         elevation = 3.dp,
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Row(
-            Modifier.fillMaxWidth().padding(vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            LanguageField("INPUT", source, Modifier.weight(1f), onSource)
-            Box(
-                modifier = Modifier
-                    .size(24.dp)
-                    .clip(CircleShape)
-                    .background(Color(0x120F172A))
-                    .border(BorderStroke(1.dp, GlassBorder), CircleShape),
-                contentAlignment = Alignment.Center,
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("→", color = Mist, fontSize = 11.sp)
+                LanguageField("MY PREFERRED (SPEAK / TYPE)", source, Modifier.weight(1f), accentValue = false, onClick = onSource)
+                Box(
+                    modifier = Modifier
+                        .size(24.dp)
+                        .clip(CircleShape)
+                        .background(Color(0x120F172A))
+                        .border(BorderStroke(1.dp, GlassBorder), CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("⇄", color = Mist, fontSize = 11.sp)
+                }
+                LanguageField("MY LISTENING (HEAR / READ)", listening, Modifier.weight(1f), accentValue = true, onClick = onListening)
             }
-            LanguageField("OUTPUT", target, Modifier.weight(1f), onTarget)
+            Box(Modifier.fillMaxWidth().height(1.dp).background(GlassBorder.copy(alpha = 0.45f)))
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("ACTIVE INCOMING LANGUAGE", color = Muted, fontSize = 8.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.7.sp)
+                Text("${listening.nativeName} · ${listening.englishName}", color = Aqua, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+            }
         }
     }
 }
 
 @Composable
-private fun LanguageField(label: String, language: LanguageOption, modifier: Modifier, onClick: () -> Unit) {
+private fun LanguageField(
+    label: String,
+    language: LanguageOption,
+    modifier: Modifier,
+    accentValue: Boolean = false,
+    onClick: () -> Unit,
+) {
     Column(modifier.clickable(onClick = onClick).padding(horizontal = 14.dp, vertical = 10.dp)) {
-        Text(label, color = Muted, fontSize = 8.sp, letterSpacing = 1.1.sp, fontWeight = FontWeight.Bold)
-        Text(language.nativeName, color = Mist, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        Text(label, color = if (accentValue) Aqua else Muted, fontSize = 8.sp, letterSpacing = 0.9.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+        Text(language.nativeName, color = if (accentValue) Aqua else Mist, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
         Text(language.englishName, color = Muted, fontSize = 9.sp, maxLines = 1)
+    }
+}
+
+@Composable
+private fun ModelMissingWarningBanner(state: AppUiState) {
+    val ttsWarn = state.missingTtsModelWarning
+    val transMissing = state.missingTranslationPacks
+    if (ttsWarn == null && transMissing.isEmpty()) return
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = Color(0x20F59E0B),
+        border = BorderStroke(1.dp, Color(0x66F59E0B)),
+        modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+    ) {
+        Column(Modifier.padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("OFFLINE MODEL WARNING", color = Color(0xFFD97706), fontSize = 8.sp, fontWeight = FontWeight.Black, letterSpacing = 0.7.sp)
+            ttsWarn?.let {
+                Text(it, color = Mist, fontSize = 10.sp, lineHeight = 14.sp)
+            }
+            if (transMissing.isNotEmpty()) {
+                Text(
+                    "Neural translation pack(s) missing (${transMissing.joinToString(", ")}) — using deterministic phrasebook/semantic fallback.",
+                    color = Mist,
+                    fontSize = 10.sp,
+                    lineHeight = 14.sp,
+                )
+            }
+        }
     }
 }
 
@@ -997,8 +1525,15 @@ private fun MessageTimeline(
     messages: List<RadioMessage>,
     modifier: Modifier,
     onReplay: (RadioMessage) -> Unit = {},
+    onRetranslate: (RadioMessage) -> Unit = {},
     playbackSpeed: Float = 1.0f,
     onCycleSpeed: () -> Unit = {},
+    onOpenMap: (senderLoc: org.itantra.app.transport.EnhancedLocation?, battery: Int?, senderName: String) -> Unit = { _, _, _ -> },
+    receiverLocation: org.itantra.app.transport.EnhancedLocation? = null,
+    onRetryImageSend: (String) -> Unit = {},
+    uiLanguage: String = "en",
+    listeningLanguage: String = uiLanguage,
+    verificationMap: Map<String, org.itantra.app.verification.VerificationEvidence> = emptyMap(),
 ) {
     val listState = rememberLazyListState()
     LaunchedEffect(messages.size) { if (messages.isNotEmpty()) listState.animateScrollToItem(messages.lastIndex) }
@@ -1008,7 +1543,26 @@ private fun MessageTimeline(
         contentPadding = PaddingValues(vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        items(messages, key = { it.id }) { MessageBubble(it, onReplay = onReplay, playbackSpeed = playbackSpeed, onCycleSpeed = onCycleSpeed) }
+        items(messages, key = { it.id }) { message ->
+            val verification = verificationMap[message.id] ?: remember(message.id, message.text, messages.size) {
+                if (message.priority != MessagePriority.EMERGENCY) {
+                    org.itantra.app.verification.OfflineVerificationEngine.verify(message, messages)
+                } else null
+            }
+            MessageBubble(
+                message,
+                onReplay = onReplay,
+                onRetranslate = onRetranslate,
+                playbackSpeed = playbackSpeed,
+                onCycleSpeed = onCycleSpeed,
+                onOpenMap = onOpenMap,
+                receiverLocation = receiverLocation,
+                onRetryImageSend = onRetryImageSend,
+                uiLanguage = uiLanguage,
+                listeningLanguage = listeningLanguage,
+                verification = verification,
+            )
+        }
     }
 }
 
@@ -1053,8 +1607,15 @@ private fun SpeakerVoiceIcon(tint: Color, modifier: Modifier = Modifier) {
 private fun MessageBubble(
     message: RadioMessage,
     onReplay: (RadioMessage) -> Unit = {},
+    onRetranslate: (RadioMessage) -> Unit = {},
     playbackSpeed: Float = 1.0f,
     onCycleSpeed: () -> Unit = {},
+    onOpenMap: (senderLoc: org.itantra.app.transport.EnhancedLocation?, battery: Int?, senderName: String) -> Unit = { _, _, _ -> },
+    receiverLocation: org.itantra.app.transport.EnhancedLocation? = null,
+    onRetryImageSend: (String) -> Unit = {},
+    uiLanguage: String = "en",
+    listeningLanguage: String = uiLanguage,
+    verification: org.itantra.app.verification.VerificationEvidence? = null,
 ) {
     if (message.direction == MessageDirection.SYSTEM) {
         Text(
@@ -1067,7 +1628,33 @@ private fun MessageBubble(
         return
     }
     val sent = message.direction == MessageDirection.SENT
+    val context = androidx.compose.ui.platform.LocalContext.current
     var detailsExpanded by remember(message.id) { mutableStateOf(false) }
+
+    val entities = message.semantic?.entities ?: emptyMap()
+    val latStr = entities["latitude"]
+    val lonStr = entities["longitude"]
+    val accStr = entities["accuracy"]
+    val timeStr = entities["locationAt"]
+    val isLastKnown = entities["isLastKnown"] == "true"
+    val locUnavailable = entities["locationUnavailable"] == "true"
+    val batStr = entities["battery"]
+    val batteryPct = batStr?.toIntOrNull()
+
+    val isLocMsg = org.itantra.app.translation.LocationMessageFormatter.isLocationMessage(message.text, message.semantic)
+    val isLocationOrEmergency = message.priority == MessagePriority.EMERGENCY || isLocMsg
+    val senderLocation: org.itantra.app.transport.EnhancedLocation? = if (isLocationOrEmergency && latStr != null && lonStr != null) {
+        runCatching {
+            org.itantra.app.transport.EnhancedLocation(
+                latitude = latStr.toDouble(),
+                longitude = lonStr.toDouble(),
+                accuracy = accStr?.toFloatOrNull() ?: 15f,
+                timestamp = timeStr?.toLongOrNull() ?: message.sentAtMs,
+                isLastKnown = isLastKnown
+            )
+        }.getOrNull()
+    } else null
+
     Row(Modifier.fillMaxWidth(), horizontalArrangement = if (sent) Arrangement.End else Arrangement.Start) {
         val bubbleShape = RoundedCornerShape(
             topStart = 20.dp,
@@ -1123,7 +1710,7 @@ private fun MessageBubble(
                                 modifier = Modifier.size(12.dp),
                             )
                             Text(
-                                "Hear",
+                                UiStrings.get(UiStrings.BTN_HEAR, uiLanguage),
                                 color = if (sent) Color.White else Color(0xFF0F172A),
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Bold,
@@ -1153,6 +1740,334 @@ private fun MessageBubble(
                 else -> Mist
             }
             Text(message.text, color = textColor, fontSize = 17.sp, lineHeight = 23.sp)
+
+            if (!isEmergency && !sent && verification != null) {
+                var showEvidenceDialog by remember(verification.messageId) { mutableStateOf(false) }
+                Spacer(Modifier.height(6.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = when (verification.status) {
+                        org.itantra.app.verification.VerificationStatus.CORROBORATED -> Color(0x2210B981)
+                        org.itantra.app.verification.VerificationStatus.CREDIBLE -> Color(0x22059669)
+                        org.itantra.app.verification.VerificationStatus.UNVERIFIED -> Color(0x22D97706)
+                        org.itantra.app.verification.VerificationStatus.SUSPICIOUS -> Color(0x33DC2626)
+                    },
+                    border = BorderStroke(
+                        1.dp,
+                        when (verification.status) {
+                            org.itantra.app.verification.VerificationStatus.CORROBORATED -> Color(0x5510B981)
+                            org.itantra.app.verification.VerificationStatus.CREDIBLE -> Color(0x55059669)
+                            org.itantra.app.verification.VerificationStatus.UNVERIFIED -> Color(0x55D97706)
+                            org.itantra.app.verification.VerificationStatus.SUSPICIOUS -> Color(0x66DC2626)
+                        }
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text("🛡", fontSize = 11.sp)
+                            Text(
+                                "${verification.status.badge} ${UiStrings.get(
+                                    when (verification.status) {
+                                        org.itantra.app.verification.VerificationStatus.CORROBORATED -> UiStrings.STATUS_CORROBORATED
+                                        org.itantra.app.verification.VerificationStatus.CREDIBLE -> UiStrings.STATUS_CREDIBLE
+                                        org.itantra.app.verification.VerificationStatus.UNVERIFIED -> UiStrings.STATUS_UNVERIFIED
+                                        org.itantra.app.verification.VerificationStatus.SUSPICIOUS -> UiStrings.STATUS_SUSPICIOUS
+                                    },
+                                    uiLanguage
+                                )}",
+                                color = when (verification.status) {
+                                    org.itantra.app.verification.VerificationStatus.CORROBORATED -> Color(0xFF10B981)
+                                    org.itantra.app.verification.VerificationStatus.CREDIBLE -> Color(0xFF10B981)
+                                    org.itantra.app.verification.VerificationStatus.UNVERIFIED -> Color(0xFFF59E0B)
+                                    org.itantra.app.verification.VerificationStatus.SUSPICIOUS -> Color(0xFFEF4444)
+                                },
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+
+                        Surface(
+                            onClick = { showEvidenceDialog = true },
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (sent) Color.White.copy(alpha = 0.15f) else Color(0xFF0F172A).copy(alpha = 0.08f),
+                            border = BorderStroke(0.8.dp, if (sent) Color.White.copy(alpha = 0.3f) else Color(0x300F172A))
+                        ) {
+                            Text(
+                                UiStrings.get(UiStrings.BTN_VIEW_EVIDENCE, uiLanguage),
+                                color = if (sent) Color.White else Color(0xFF0F172A),
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                }
+
+                if (showEvidenceDialog) {
+                    VerificationEvidenceDialog(
+                        evidence = verification,
+                        onDismiss = { showEvidenceDialog = false },
+                        uiLanguage = uiLanguage
+                    )
+                }
+            }
+
+            if (message.imageUri != null || message.transferProgress != null) {
+                Spacer(Modifier.height(8.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (sent) Color(0x25FFFFFF) else Color(0x100F172A))
+                        .border(1.dp, if (sent) Color(0x35FFFFFF) else GlassBorder, RoundedCornerShape(14.dp))
+                        .padding(8.dp)
+                ) {
+                    val bitmap = remember(message.imageUri) {
+                        message.imageUri?.let { uriStr ->
+                            runCatching {
+                                val uri = Uri.parse(uriStr)
+                                if (uri.scheme == "file") {
+                                    BitmapFactory.decodeFile(uri.path)
+                                } else {
+                                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                                        BitmapFactory.decodeStream(stream)
+                                    }
+                                }
+                            }.getOrNull()?.asImageBitmap()
+                        }
+                    }
+
+                    if (bitmap != null) {
+                        Image(
+                            bitmap = bitmap,
+                            contentDescription = UiStrings.get(UiStrings.PHOTO, uiLanguage),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 240.dp)
+                                .clip(RoundedCornerShape(10.dp)),
+                            contentScale = ContentScale.Crop
+                        )
+                    }
+
+                    val progress = message.transferProgress
+                    val statusText = message.transferStatus
+                    if (progress != null && progress < 1.0f && !statusText.orEmpty().contains("failed", ignoreCase = true)) {
+                        Spacer(Modifier.height(6.dp))
+                        LinearProgressIndicator(
+                            progress = { progress },
+                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)),
+                            color = if (sent) Aqua else Color(0xFF2563EB),
+                            trackColor = Color(0x33888888)
+                        )
+                    }
+
+                    if (statusText != null) {
+                        Spacer(Modifier.height(4.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val localizedStatusText = when {
+                                statusText.startsWith("Sending photo", ignoreCase = true) -> {
+                                    val pct = statusText.substringAfterLast("...", "").trim()
+                                    "${UiStrings.get(UiStrings.SENDING_PHOTO, uiLanguage)} $pct".trim()
+                                }
+                                statusText.startsWith("Receiving photo", ignoreCase = true) -> {
+                                    val pct = statusText.substringAfterLast("...", "").trim()
+                                    "${UiStrings.get(UiStrings.RECEIVING_PHOTO, uiLanguage)} $pct".trim()
+                                }
+                                statusText.contains("sent", ignoreCase = true) -> UiStrings.get(UiStrings.PHOTO_SENT, uiLanguage)
+                                statusText.contains("received", ignoreCase = true) -> UiStrings.get(UiStrings.PHOTO_RECEIVED, uiLanguage)
+                                statusText.contains("failed", ignoreCase = true) -> UiStrings.get(UiStrings.TRANSFER_FAILED, uiLanguage)
+                                else -> statusText
+                            }
+                            Text(
+                                text = localizedStatusText,
+                                color = when {
+                                    statusText.contains("failed", ignoreCase = true) -> Alert
+                                    statusText.contains("sent", ignoreCase = true) || statusText.contains("received", ignoreCase = true) -> Color(0xFF10B981)
+                                    else -> if (sent) Color(0xCCFFFFFF) else Muted
+                                },
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+
+                            if (statusText.contains("failed", ignoreCase = true) && sent) {
+                                Button(
+                                    onClick = { onRetryImageSend(message.id) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = Alert, contentColor = Color.White),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                    modifier = Modifier.height(28.dp),
+                                    shape = RoundedCornerShape(8.dp)
+                                ) {
+                                    Text(UiStrings.get(UiStrings.BTN_RETRY, uiLanguage), fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (isEmergency || senderLocation != null || locUnavailable) {
+                val locationUiLang = if (!sent) listeningLanguage else message.sourceLanguage.ifBlank { uiLanguage }
+                Spacer(Modifier.height(10.dp))
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    color = if (isEmergency) Color(0x35DC2626) else Color(0x150F172A),
+                    border = BorderStroke(1.2.dp, if (isEmergency) Color(0x60DC2626) else Color(0x250F172A))
+                ) {
+                    Column(Modifier.padding(10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                if (isEmergency) "🚨 SOS" else "📍 ${UiStrings.get(UiStrings.SEND_LOCATION, locationUiLang).uppercase()}",
+                                color = if (isEmergency) Alert else Aqua,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Black,
+                                letterSpacing = 0.6.sp
+                            )
+                        }
+                        Spacer(Modifier.height(5.dp))
+                        if (senderLocation != null) {
+                            Text(
+                                "📍 ${UiStrings.get(UiStrings.SENDER_LOCATION, locationUiLang)}\n${String.format(java.util.Locale.US, "%.5f, %.5f", senderLocation.latitude, senderLocation.longitude)}${if (senderLocation.isLastKnown) " (${UiStrings.get(UiStrings.LAST_KNOWN_LOCATION, locationUiLang)})" else ""}",
+                                color = if (sent) Color.White else Mist,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                lineHeight = 16.sp
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                "${UiStrings.get(UiStrings.ACCURACY, locationUiLang)}: ±${senderLocation.accuracy.toInt()} m",
+                                color = if (sent) Color(0xCCFFFFFF) else Muted,
+                                fontSize = 10.sp
+                            )
+                        } else {
+                            Text(
+                                "📍 ${UiStrings.get(UiStrings.SENDER_LOCATION, locationUiLang)}: ${UiStrings.get(UiStrings.LOCATION_UNAVAILABLE, locationUiLang)}",
+                                color = if (sent) Color(0xCCFFFFFF) else Muted,
+                                fontSize = 11.sp,
+                                fontStyle = androidx.compose.ui.text.font.FontStyle.Italic
+                            )
+                        }
+
+                        Spacer(Modifier.height(4.dp))
+                        if (batteryPct != null && batteryPct >= 0) {
+                            Text(
+                                "🔋 ${UiStrings.get(UiStrings.SENDER_BATTERY, locationUiLang)}: $batteryPct%",
+                                color = if (batteryPct > 20) Color(0xFF10B981) else Color(0xFFEF4444),
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        } else if (isEmergency) {
+                            Text(
+                                "🔋 ${UiStrings.get(UiStrings.SENDER_BATTERY, locationUiLang)}: ${UiStrings.get(UiStrings.BATTERY_UNAVAILABLE, locationUiLang)}",
+                                color = if (sent) Color(0xCCFFFFFF) else Muted,
+                                fontSize = 10.sp
+                            )
+                        }
+
+                        // WhatsApp-style Offline Map Preview
+                        if (senderLocation != null) {
+                            val senderDisplayName = if (sent) UiStrings.get(UiStrings.YOU, locationUiLang) else (message.senderName ?: UiStrings.get(UiStrings.SENDER, locationUiLang))
+                            Spacer(Modifier.height(8.dp))
+                            Surface(
+                                onClick = {
+                                    onOpenMap(
+                                        senderLocation,
+                                        batteryPct,
+                                        senderDisplayName
+                                    )
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(150.dp),
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(1.dp, Color(0x30FFFFFF))
+                            ) {
+                                org.itantra.app.ui.map.OfflineMapView(
+                                    senderLocation = senderLocation,
+                                    receiverLocation = receiverLocation,
+                                    modifier = Modifier.fillMaxSize(),
+                                    isPreview = true
+                                )
+                            }
+
+                            // Distance and details
+                            val distText = if (receiverLocation != null) {
+                                val meters = org.itantra.app.transport.RescueLocation.calculateDistanceMeters(
+                                    senderLocation.latitude, senderLocation.longitude,
+                                    receiverLocation.latitude, receiverLocation.longitude
+                                )
+                                org.itantra.app.transport.RescueLocation.formatDistance(meters)
+                            } else "Acquiring GNSS…"
+
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("📏 ${UiStrings.get(UiStrings.DISTANCE, locationUiLang)}: $distText", color = Color(0xFFF59E0B), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                                Text(UiStrings.get(UiStrings.GNSS_STRAIGHT_LINE, locationUiLang), color = if (sent) Color(0x99FFFFFF) else Muted, fontSize = 9.sp)
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = {
+                                        org.itantra.app.ui.map.GoogleMapsHelper.open(
+                                            context,
+                                            senderLocation.latitude,
+                                            senderLocation.longitude,
+                                            senderDisplayName
+                                        )
+                                    },
+                                    modifier = Modifier.weight(1f).height(38.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (isEmergency) Alert else Color(0xFF2563EB),
+                                        contentColor = Color.White
+                                    )
+                                ) {
+                                    Text(UiStrings.get(UiStrings.BTN_OPEN_MAP, locationUiLang), fontWeight = FontWeight.Black, fontSize = 11.sp, letterSpacing = 0.8.sp)
+                                }
+
+                                OutlinedButton(
+                                    onClick = {
+                                        onOpenMap(
+                                            senderLocation,
+                                            batteryPct,
+                                            senderDisplayName
+                                        )
+                                    },
+                                    modifier = Modifier.height(38.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, if (isEmergency) Alert.copy(alpha = 0.6f) else Color(0x60FFFFFF)),
+                                    colors = ButtonDefaults.outlinedButtonColors(
+                                        contentColor = if (sent) Color.White else Mist
+                                    )
+                                ) {
+                                    Text(UiStrings.get(UiStrings.BTN_OFFLINE_MAP, locationUiLang), fontWeight = FontWeight.Bold, fontSize = 10.sp)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             val durationMs = remember(message.semantic, message.recordedDurationMs, message.text) {
                 if (message.recordedDurationMs > 0) message.recordedDurationMs else
                 runCatching {
@@ -1169,7 +2084,7 @@ private fun MessageBubble(
                 val bytes = if (sent) message.measuredWifiTxBytes else (message.packetBytes.toLong().takeIf { it > 0 })
                 val labelPrefix = if (sent) "App TX" else "App RX"
                 Text(
-                    if (bytes == null) "Speech bitrate · transmitting on link"
+                    if (bytes == null) "Speech bitrate · ${UiStrings.get(UiStrings.TRANSMITTING, uiLanguage)}"
                     else String.format(java.util.Locale.US, "$labelPrefix · %.1f bps",
                         org.itantra.app.model.SpeechBitrate.bitsPerSecond(bytes, durationMs), bytes, durationMs / 1000.0),
                     color = if (sent) Color(0xFF93C5FD) else Color(0xFF0D9488), fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
@@ -1178,11 +2093,23 @@ private fun MessageBubble(
                 if (detailsExpanded) Text("${bytes ?: "Pending"} B wire ${if (sent) "TX" else "RX"} / ${String.format(java.util.Locale.US, "%.2f", durationMs / 1000.0)} s ${if (message.recordedDurationMs > 0) "recorded" else "speech"}\nApp frames incl. encryption/retries; excludes ACK, setup, call controls & link overhead",
                     color = if (sent) Color(0xB3FFFFFF) else Muted, fontSize = 12.sp, lineHeight = 17.sp)
             }
+            val activeMessageLang = if (sent) message.sourceLanguage.ifBlank { uiLanguage } else listeningLanguage
             message.originalText?.takeIf { it != message.text }?.let { original ->
                 Spacer(Modifier.height(7.dp))
                 Box(Modifier.fillMaxWidth().height(1.dp).background(if (sent) Color.White.copy(alpha = 0.15f) else Color(0x100F172A)))
                 Spacer(Modifier.height(5.dp))
-                Text("Original: $original", color = if (sent) Color(0xB3FFFFFF) else Muted, fontSize = 11.sp, lineHeight = 15.sp)
+                Text("${UiStrings.originalLabel(activeMessageLang)}: $original", color = if (sent) Color(0xB3FFFFFF) else Muted, fontSize = 11.sp, lineHeight = 15.sp)
+            }
+            if (!sent && message.text.isNotBlank() && message.messageType != "IMAGE" && message.targetLanguage != listeningLanguage) {
+                val targetName = SupportedLanguages.firstOrNull { it.code == listeningLanguage }?.englishName ?: listeningLanguage
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "↻ Translate to $targetName",
+                    color = Aqua,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.clickable { onRetranslate(message) }.padding(vertical = 2.dp),
+                )
             }
             Spacer(Modifier.height(5.dp))
             Text(
@@ -1196,12 +2123,15 @@ private fun MessageBubble(
                     }
                     append("  •  ")
                     append(when (message.state) {
-                        DeliveryState.QUEUED -> "queued"
+                        DeliveryState.QUEUED -> "queued (offline)"
                         DeliveryState.EXTERNAL_HANDOFF -> "handed off"
-                        DeliveryState.SENT -> "sent"
-                        DeliveryState.ACKNOWLEDGED -> "delivered"
+                        DeliveryState.SENT -> UiStrings.get(UiStrings.SENT, uiLanguage)
+                        DeliveryState.HUB_RECEIVED -> "hub saved"
+                        DeliveryState.QUEUED_FOR_RECIPIENT -> "queued at hub"
+                        DeliveryState.ACKNOWLEDGED -> UiStrings.get(UiStrings.DELIVERED, uiLanguage)
                         DeliveryState.READ -> "read"
-                        DeliveryState.SPOKEN -> "played"
+                        DeliveryState.SPOKEN -> UiStrings.get(UiStrings.PLAYED, uiLanguage)
+                        DeliveryState.FAILED -> "failed"
                     })
                     message.semantic?.takeIf { it.intent != SemanticIntent.UNKNOWN }?.let { append("  •  ${it.compactBytes} B core") }
                 },
@@ -1251,6 +2181,11 @@ private fun Composer(
     onTalkStart: () -> Unit,
     onTalkStop: () -> Unit,
     onEmergency: () -> Unit,
+    onSendLocation: () -> Unit = {},
+    onCapturePhoto: () -> Unit = {},
+    onAttachFile: () -> Unit = {},
+    uiLanguage: String = state.uiLanguage,
+    asrInputLevelFlow: kotlinx.coroutines.flow.StateFlow<Float>? = null,
 ) {
     val haptic = LocalHapticFeedback.current
     val talkCorner by animateDpAsState(if (state.isHoldingToTalk) 31.dp else 18.dp, spring(), label = "talkCorner")
@@ -1281,7 +2216,7 @@ private fun Composer(
             OutlinedTextField(
                 value = state.draft,
                 onValueChange = onDraft,
-                placeholder = { Text("Message", color = Muted, fontSize = 13.sp) },
+                placeholder = { Text(UiStrings.get(UiStrings.MSG_PLACEHOLDER, uiLanguage), color = Muted, fontSize = 13.sp) },
                 modifier = Modifier.weight(1f),
                 shape = RoundedCornerShape(16.dp),
                 colors = OutlinedTextFieldDefaults.colors(
@@ -1297,6 +2232,39 @@ private fun Composer(
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                 keyboardActions = KeyboardActions(onSend = { onSend() }),
             )
+            Surface(
+                onClick = onSendLocation,
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0x0C0F172A),
+                border = BorderStroke(1.dp, GlassBorder),
+                modifier = Modifier.size(52.dp).semantics { contentDescription = "Send current location" },
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text("📍", fontSize = 18.sp)
+                }
+            }
+            Surface(
+                onClick = onCapturePhoto,
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0x0C0F172A),
+                border = BorderStroke(1.dp, GlassBorder),
+                modifier = Modifier.size(46.dp).semantics { contentDescription = "Capture and send photo" },
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text("📷", fontSize = 16.sp)
+                }
+            }
+            Surface(
+                onClick = onAttachFile,
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0x0C0F172A),
+                border = BorderStroke(1.dp, GlassBorder),
+                modifier = Modifier.size(46.dp).semantics { contentDescription = "Attach voice or general file" },
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text("📎", fontSize = 16.sp)
+                }
+            }
             Button(
                 onClick = onSend,
                 enabled = state.draft.isNotBlank(),
@@ -1310,7 +2278,7 @@ private fun Composer(
                     disabledContentColor = Muted,
                 ),
                 border = BorderStroke(1.dp, if (state.draft.isNotBlank()) Color(0xFF0F172A) else GlassBorder),
-            ) { Text("SEND", fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = .5.sp) }
+            ) { Text(UiStrings.get(UiStrings.BTN_SEND, uiLanguage), fontSize = 10.sp, fontWeight = FontWeight.Black, letterSpacing = .5.sp) }
         }
         Spacer(Modifier.height(9.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1319,69 +2287,70 @@ private fun Composer(
                 colors = ButtonDefaults.buttonColors(containerColor = AlertGlass, contentColor = Alert),
                 modifier = Modifier.height(64.dp).border(1.dp, AlertGlassBorder, RoundedCornerShape(18.dp)).semantics { contentDescription = "Open emergency priority messages" },
                 shape = RoundedCornerShape(18.dp),
-            ) { Text("SOS", fontWeight = FontWeight.Black, fontSize = 13.sp, letterSpacing = 0.6.sp) }
+            ) { Text(UiStrings.get(UiStrings.BTN_SOS, uiLanguage), fontWeight = FontWeight.Black, fontSize = 13.sp, letterSpacing = 0.6.sp) }
             Box(
                 modifier = Modifier.weight(1f).height(64.dp).graphicsLayer { scaleX = talkScale; scaleY = talkScale }
-                    .shadow(if (state.isHoldingToTalk) 10.dp else 4.dp, talkShape, ambientColor = Color(0x300F172A), spotColor = Color(0x200F172A)).clip(talkShape)
-                    .background(talkColor).border(1.5.dp, talkBorder, talkShape)
-                    .semantics {
-                        role = Role.Button
-                        contentDescription = when {
-                            state.mode == ConversationMode.CONTINUOUS && state.isHoldingToTalk -> "Stop automatic conversation"
-                            state.mode == ConversationMode.CONTINUOUS -> "Start automatic conversation"
-                            state.linkStatus == LinkStatus.CONNECTED -> "Push to talk and send"
-                            else -> "Push to talk and transcribe speech offline"
-                        }
+                .shadow(if (state.isHoldingToTalk) 10.dp else 4.dp, talkShape, ambientColor = Color(0x300F172A), spotColor = Color(0x200F172A)).clip(talkShape)
+                .background(talkColor).border(1.5.dp, talkBorder, talkShape)
+                .semantics {
+                    role = Role.Button
+                    contentDescription = when {
+                        state.mode == ConversationMode.CONTINUOUS && state.isHoldingToTalk -> "Stop automatic conversation"
+                        state.mode == ConversationMode.CONTINUOUS -> "Start automatic conversation"
+                        state.linkStatus == LinkStatus.CONNECTED -> "Push to talk and send"
+                        else -> "Push to talk and transcribe speech offline"
                     }
-                    .then(talkInteraction),
-                contentAlignment = Alignment.Center,
+                }
+                .then(talkInteraction),
+            contentAlignment = Alignment.Center,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+                modifier = Modifier.padding(horizontal = 14.dp),
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                    modifier = Modifier.padding(horizontal = 14.dp),
-                ) {
-                    PushToTalkIllustration(
-                        isHolding = state.isHoldingToTalk,
-                        inputLevel = state.asrInputLevel,
+                PushToTalkIllustration(
+                    isHolding = state.isHoldingToTalk,
+                    inputLevel = state.asrInputLevel,
+                    inputLevelFlow = asrInputLevelFlow,
+                    color = if (state.isHoldingToTalk) Color.White else Color(0xFF0F172A),
+                )
+                Spacer(Modifier.width(12.dp))
+                Column(horizontalAlignment = Alignment.Start) {
+                    Text(
+                        when {
+                            state.mode == ConversationMode.CONTINUOUS && state.isHoldingToTalk -> "TAP TO STOP"
+                            state.mode == ConversationMode.CONTINUOUS -> "START CONVERSATION"
+                            state.isHoldingToTalk && state.linkStatus == LinkStatus.CONNECTED -> "RELEASE TO TRANSMIT"
+                            state.isHoldingToTalk -> "RELEASE TO TRANSCRIBE"
+                            else -> UiStrings.get(UiStrings.PUSH_TO_TALK, uiLanguage)
+                        },
                         color = if (state.isHoldingToTalk) Color.White else Color(0xFF0F172A),
+                        fontWeight = FontWeight.Black,
+                        fontSize = 13.sp,
+                        letterSpacing = 0.5.sp,
                     )
-                    Spacer(Modifier.width(12.dp))
-                    Column(horizontalAlignment = Alignment.Start) {
-                        Text(
-                            when {
-                                state.mode == ConversationMode.CONTINUOUS && state.isHoldingToTalk -> "TAP TO STOP"
-                                state.mode == ConversationMode.CONTINUOUS -> "START CONVERSATION"
-                                state.isHoldingToTalk && state.linkStatus == LinkStatus.CONNECTED -> "RELEASE TO TRANSMIT"
-                                state.isHoldingToTalk -> "RELEASE TO TRANSCRIBE"
-                                else -> "PUSH TO TALK"
-                            },
-                            color = if (state.isHoldingToTalk) Color.White else Color(0xFF0F172A),
-                            fontWeight = FontWeight.Black,
-                            fontSize = 13.sp,
-                            letterSpacing = 0.5.sp,
-                        )
-                        Text(
-                            when {
-                                state.isHoldingToTalk -> "Live offline voice packet transmitting"
-                                state.asrStatus == AsrStatus.READY -> "${state.sourceLanguage.englishName.uppercase()} OFFLINE ENGINE READY"
-                                state.asrStatus == AsrStatus.LOADING -> "LOADING SPEECH ENGINE…"
-                                state.asrStatus == AsrStatus.LISTENING -> "TRANSCRIBING SPEECH…"
-                                state.asrStatus == AsrStatus.PROCESSING -> "FINALIZING TRANSCRIPT…"
-                                state.asrStatus == AsrStatus.UNSUPPORTED -> "VOICE PACK UNAVAILABLE"
-                                state.asrStatus == AsrStatus.ERROR -> "SPEECH ENGINE ERROR"
-                                else -> "OFFLINE VOICE READY"
-                            },
-                            color = if (state.isHoldingToTalk) Color(0xCCFFFFFF) else Muted,
-                            fontSize = 8.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.3.sp,
-                        )
-                    }
+                    Text(
+                        when {
+                            state.isHoldingToTalk -> "Live offline voice packet transmitting"
+                            state.asrStatus == AsrStatus.READY -> "${state.sourceLanguage.nativeName} ${UiStrings.get(UiStrings.OFFLINE_ENGINE_READY, uiLanguage)}"
+                            state.asrStatus == AsrStatus.LOADING -> "LOADING SPEECH ENGINE…"
+                            state.asrStatus == AsrStatus.LISTENING -> "TRANSCRIBING SPEECH…"
+                            state.asrStatus == AsrStatus.PROCESSING -> "FINALIZING TRANSCRIPT…"
+                            state.asrStatus == AsrStatus.UNSUPPORTED -> "VOICE PACK UNAVAILABLE"
+                            state.asrStatus == AsrStatus.ERROR -> "SPEECH ENGINE ERROR"
+                            else -> "OFFLINE VOICE READY"
+                        },
+                        color = if (state.isHoldingToTalk) Color(0xCCFFFFFF) else Muted,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.3.sp,
+                    )
                 }
             }
         }
     }
+}
 }
 
 @Composable
@@ -1390,7 +2359,12 @@ private fun PushToTalkIllustration(
     inputLevel: Float,
     color: Color,
     modifier: Modifier = Modifier,
+    inputLevelFlow: kotlinx.coroutines.flow.StateFlow<Float>? = null,
 ) {
+    val liveLevel = if (inputLevelFlow != null) {
+        val f by inputLevelFlow.collectAsState()
+        f
+    } else inputLevel
     if (isHolding) {
         val transition = rememberInfiniteTransition(label = "pttWave")
         val phase by transition.animateFloat(
@@ -1406,7 +2380,7 @@ private fun PushToTalkIllustration(
             val gap = (size.width - totalBarWidth) / (bars - 1)
             repeat(bars) { index ->
                 val sine = kotlin.math.abs(kotlin.math.sin(phase + index * 0.95f))
-                val amp = 0.25f + 0.75f * inputLevel.coerceIn(0f, 1f)
+                val amp = 0.25f + 0.75f * liveLevel.coerceIn(0f, 1f)
                 val ratio = (0.22f + 0.78f * sine * amp).coerceIn(0.18f, 1f)
                 val barHeight = size.height * ratio
                 drawRoundRect(
@@ -1538,16 +2512,18 @@ private fun ContactsScreen(
         onSelect(contact)
     }
     val query = state.chatSearch.trim()
-    val recentContacts = state.contacts.map { contact ->
-        val conversation = state.messages.conversationWith(contact.id, contact.name)
-        val last = conversation.lastOrNull()
-        val unread = conversation.count { it.direction == MessageDirection.RECEIVED && it.readAtMs == null }
-        Triple(contact, last, unread)
-    }.filter { (contact, _, _) ->
-        query.isBlank() || contact.name.contains(query, ignoreCase = true) ||
-            state.messages.conversationWith(contact.id, contact.name).any { it.text.contains(query, ignoreCase = true) }
-    }.sortedWith(compareByDescending<Triple<DirectContact, RadioMessage?, Int>> { it.second?.sentAtMs ?: 0L }
-        .thenByDescending { it.first.connected })
+    val recentContacts = remember(state.contacts, state.messages, query) {
+        state.contacts.map { contact ->
+            val conversation = state.messages.conversationWith(contact.id, conversationId = contact.conversationId)
+            val last = conversation.lastOrNull()
+            val unread = conversation.count { it.direction == MessageDirection.RECEIVED && it.readAtMs == null }
+            Triple(contact, last, unread)
+        }.filter { (contact, _, _) ->
+            query.isBlank() || contact.name.contains(query, ignoreCase = true) ||
+                state.messages.conversationWith(contact.id, conversationId = contact.conversationId).any { it.text.contains(query, ignoreCase = true) }
+        }.sortedWith(compareByDescending<Triple<DirectContact, RadioMessage?, Int>> { it.second?.sentAtMs ?: 0L }
+            .thenByDescending { it.first.connected })
+    }
     LazyColumn(
         modifier.fillMaxSize().focusRequester(screenFocus).focusable().padding(horizontal = 18.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -1559,7 +2535,7 @@ private fun ContactsScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(Modifier.weight(1f)) {
-                    Text("Chats", color = Mist, fontSize = 24.sp, fontWeight = FontWeight.Bold)
+                    Text(UiStrings.get(UiStrings.TAB_CHATS, state.uiLanguage), color = Mist, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                 }
                 Surface(
                     onClick = onEditProfile,
@@ -1568,7 +2544,7 @@ private fun ContactsScreen(
                     border = BorderStroke(1.dp, PrimaryAction),
                 ) {
                     Text(
-                        "PROFILE",
+                        UiStrings.get(UiStrings.PROFILE, state.uiLanguage),
                         color = OnPrimaryAction,
                         fontSize = 9.sp,
                         fontWeight = FontWeight.Bold,
@@ -1605,7 +2581,7 @@ private fun ContactsScreen(
                         color = ChipBg,
                         border = BorderStroke(1.dp, GlassBorder),
                     ) {
-                        Text("EDIT", color = Mist, fontSize = 8.sp, fontWeight = FontWeight.Black, letterSpacing = 0.5.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
+                        Text(UiStrings.get(UiStrings.EDIT, state.uiLanguage), color = Mist, fontSize = 8.sp, fontWeight = FontWeight.Black, letterSpacing = 0.5.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp))
                     }
                 }
             }
@@ -1616,7 +2592,7 @@ private fun ContactsScreen(
                 onValueChange = onSearch,
                 modifier = Modifier.fillMaxWidth().shadow(3.dp, RoundedCornerShape(16.dp), ambientColor = if (IsDarkTheme) Color(0x40000000) else Color(0x180F172A), spotColor = if (IsDarkTheme) Color(0x60000000) else Color(0x200F172A)).background(LiquidGlassSurface, RoundedCornerShape(16.dp)),
                 singleLine = true,
-                placeholder = { Text("Search contacts and messages", color = Muted, fontSize = 12.sp) },
+                placeholder = { Text(UiStrings.get(UiStrings.SEARCH_CHATS_PLACEHOLDER, state.uiLanguage), color = Muted, fontSize = 12.sp) },
                 shape = RoundedCornerShape(16.dp),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = PrimaryAction,
@@ -1678,20 +2654,20 @@ private fun ContactsScreen(
                     Spacer(Modifier.width(12.dp))
                     Column(Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text("Everyone", color = Mist, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                            Text(UiStrings.get(UiStrings.EVERYONE, state.uiLanguage), color = Mist, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                             Spacer(Modifier.width(6.dp))
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
                                 color = PrimaryAction,
                                 border = BorderStroke(1.dp, PrimaryAction),
                             ) {
-                                Text("BROADCAST", color = OnPrimaryAction, fontSize = 7.sp, fontWeight = FontWeight.Black, letterSpacing = 0.4.sp, modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp))
+                                Text(UiStrings.get(UiStrings.BROADCAST, state.uiLanguage), color = OnPrimaryAction, fontSize = 7.sp, fontWeight = FontWeight.Black, letterSpacing = 0.4.sp, modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp))
                             }
                         }
                     }
                     Spacer(Modifier.width(8.dp))
                     Column(horizontalAlignment = Alignment.End) {
-                        Text(state.targetLanguage.englishName.uppercase(), color = Mist, fontSize = 8.sp, fontWeight = FontWeight.Bold)
+                        Text(state.listeningLanguage.englishName.uppercase(), color = Aqua, fontSize = 8.sp, fontWeight = FontWeight.Bold)
                         Spacer(Modifier.height(3.dp))
                         Surface(
                             shape = RoundedCornerShape(6.dp),
@@ -1699,7 +2675,7 @@ private fun ContactsScreen(
                             border = BorderStroke(1.dp, if (state.appHandshakeComplete) PrimaryAction else GlassBorder),
                         ) {
                             Text(
-                                if (state.appHandshakeComplete) "ONLINE" else "STANDBY",
+                                if (state.appHandshakeComplete) UiStrings.get(UiStrings.ONLINE, state.uiLanguage) else UiStrings.get(UiStrings.STANDBY, state.uiLanguage),
                                 color = if (state.appHandshakeComplete) OnPrimaryAction else Muted,
                                 fontSize = 7.sp,
                                 fontWeight = FontWeight.Black,
@@ -1717,7 +2693,7 @@ private fun ContactsScreen(
         if (connectedContacts.isNotEmpty()) {
             item {
                 Text(
-                    "DIRECT 1-ON-1 CHATS",
+                    UiStrings.get(UiStrings.DIRECT_CHATS, state.uiLanguage),
                     color = Mist,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Black,
@@ -1726,6 +2702,7 @@ private fun ContactsScreen(
                 )
             }
             items(connectedContacts, key = { "connected_${it.first.id}" }) { (contact, last, unread) ->
+                val effectiveUnread = maxOf(unread, contact.unreadCount)
                 ContactCard(
                     name = contact.name,
                     language = SupportedLanguages.firstOrNull { it.code == contact.languageCode }?.englishName ?: contact.languageCode,
@@ -1733,8 +2710,11 @@ private fun ContactsScreen(
                     accent = Aqua,
                     connected = true,
                     timestamp = last?.sentAtMs,
-                    unread = unread,
+                    unread = effectiveUnread,
                     delivery = last?.takeIf { it.direction == MessageDirection.SENT }?.state,
+                    deviceIdTag = contact.id,
+                    previewText = last?.text,
+                    priorityBadge = contact.emergencyPriority?.takeIf { it == "EMERGENCY" || it == "HIGH" },
                     onClick = { selectContact(contact) },
                 )
             }
@@ -1743,7 +2723,7 @@ private fun ContactsScreen(
         if (offlineContacts.isNotEmpty()) {
             item {
                 Text(
-                    "PREVIOUS CHATS",
+                    UiStrings.get(UiStrings.PREVIOUS_CHATS, state.uiLanguage),
                     color = Muted,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Black,
@@ -1752,6 +2732,7 @@ private fun ContactsScreen(
                 )
             }
             items(offlineContacts, key = { it.first.id }) { (contact, last, unread) ->
+                val effectiveUnread = maxOf(unread, contact.unreadCount)
                 ContactCard(
                     name = contact.name,
                     language = SupportedLanguages.firstOrNull { it.code == contact.languageCode }?.englishName ?: contact.languageCode,
@@ -1759,8 +2740,11 @@ private fun ContactsScreen(
                     accent = Aqua,
                     connected = false,
                     timestamp = last?.sentAtMs,
-                    unread = unread,
+                    unread = effectiveUnread,
                     delivery = last?.takeIf { it.direction == MessageDirection.SENT }?.state,
+                    deviceIdTag = contact.id,
+                    previewText = last?.text,
+                    priorityBadge = contact.emergencyPriority?.takeIf { it == "EMERGENCY" || it == "HIGH" },
                     onClick = { selectContact(contact) },
                 )
             }
@@ -1792,9 +2776,9 @@ private fun ContactsScreen(
                         Spacer(Modifier.height(12.dp))
                         val isLinkActive = state.linkStatus == LinkStatus.CONNECTED
                         Text(
-                            if (isLinkActive) "Link Connected · Initializing Peer"
-                            else if (query.isBlank()) "No iTantra chats yet"
-                            else "No matching chats",
+                            if (isLinkActive) UiStrings.get(UiStrings.LINK_INITIALIZING, state.uiLanguage)
+                            else if (query.isBlank()) UiStrings.get(UiStrings.NO_CHATS_YET, state.uiLanguage)
+                            else UiStrings.get(UiStrings.NO_MATCHING_CHATS, state.uiLanguage),
                             color = Mist,
                             fontWeight = FontWeight.Bold,
                             fontSize = 15.sp
@@ -1802,7 +2786,7 @@ private fun ContactsScreen(
                         Spacer(Modifier.height(5.dp))
                         Text(
                             if (isLinkActive) "Connected to ${state.peerName}. Direct contact identity exchanging automatically."
-                            else "Create a Wi‑Fi Direct link. Connected phones exchange identity and listening language automatically.",
+                            else UiStrings.get(UiStrings.OPEN_LINK_HINT, state.uiLanguage),
                             color = Muted,
                             fontSize = 10.sp,
                             textAlign = TextAlign.Center,
@@ -1833,6 +2817,9 @@ private fun ContactCard(
     timestamp: Long? = null,
     unread: Int = 0,
     delivery: DeliveryState? = null,
+    deviceIdTag: String? = null,
+    previewText: String? = null,
+    priorityBadge: String? = null,
     onClick: () -> Unit,
 ) {
     LiquidGlassCard(
@@ -1855,12 +2842,34 @@ private fun ContactCard(
             }
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
-                Text(name, color = Mist, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(name, color = Mist, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                    if (priorityBadge != null) {
+                        Spacer(Modifier.width(6.dp))
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = if (priorityBadge == "EMERGENCY") Alert else Color(0xFFB45309),
+                        ) {
+                            Text(
+                                priorityBadge,
+                                color = Color.White,
+                                fontSize = 7.sp,
+                                fontWeight = FontWeight.Black,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                            )
+                        }
+                    }
+                }
+                if (!deviceIdTag.isNullOrBlank()) {
+                    Text(deviceIdTag, color = Muted, fontSize = 8.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
                 Spacer(Modifier.height(2.dp))
                 Text(
-                    if (connected) "Tap to talk · 1-on-1 private chat" else language,
-                    color = if (connected) Aqua else Muted,
-                    fontSize = 9.sp,
+                    previewText?.takeIf { it.isNotBlank() } ?: if (connected) "Tap to talk · 1-on-1 private chat" else language,
+                    color = if (connected && previewText.isNullOrBlank()) Aqua else Muted,
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     fontWeight = if (connected) FontWeight.SemiBold else FontWeight.Normal,
                 )
             }
@@ -1892,6 +2901,8 @@ private fun ContactCard(
                             when (delivery) {
                                 DeliveryState.READ -> "READ"
                                 DeliveryState.ACKNOWLEDGED -> "DELIVERED"
+                                DeliveryState.QUEUED_FOR_RECIPIENT -> "AT HUB"
+                                DeliveryState.HUB_RECEIVED -> "HUB SAVED"
                                 DeliveryState.SENT -> "SENT"
                                 DeliveryState.QUEUED -> "QUEUED"
                                 else -> delivery.name
@@ -1941,11 +2952,37 @@ private fun LinkScreen(
     onDisconnect: () -> Unit,
     onWifiDirectAssist: () -> Unit,
     requestPermissions: () -> Unit,
+    onToggleLocate: () -> Unit = {},
+    onReconnectHub: () -> Unit = {},
+    onOpenWifiSettings: () -> Unit = {},
+    onToggleEmergencyReady: (Boolean) -> Unit = {},
+    onOpenBatterySettings: () -> Unit = {},
+    onSaveHubEndpoint: (String, String, String, org.itantra.app.transport.HubWireFramingMode, Boolean, String, String) -> Unit = { _, _, _, _, _, _, _ -> },
+    onSaveHubRole: (org.itantra.app.transport.HubDeviceRole, String) -> Unit = { _, _ -> },
+    onClearTrustedHubs: () -> Unit = {},
+    onOpenRescueChat: () -> Unit = {},
 ) {
     Column(modifier.fillMaxSize()) {
         TransportSelector(state.linkKind, onSelectTransport)
         Spacer(Modifier.height(10.dp))
-        if (state.linkKind == LinkKind.LORA) {
+        if (state.linkKind == LinkKind.HUB_WIFI) {
+            EdgeHubSetupDashboard(
+                state = state,
+                modifier = Modifier.weight(1f),
+                onReconnectHub = onReconnectHub,
+                onDisconnectHub = onDisconnect,
+                onTestLink = onTestLink,
+                onOpenContacts = onOpenContacts,
+                onOpenWifiSettings = onOpenWifiSettings,
+                onRequestPermissions = requestPermissions,
+                onToggleEmergencyReady = onToggleEmergencyReady,
+                onOpenBatterySettings = onOpenBatterySettings,
+                onSaveEndpoint = onSaveHubEndpoint,
+                onSaveHubRole = onSaveHubRole,
+                onClearTrustedHubs = onClearTrustedHubs,
+                onOpenRescueChat = onOpenRescueChat,
+            )
+        } else if (state.linkKind == LinkKind.LORA) {
             LoraSetupDashboard(
                 state = state,
                 modifier = Modifier.weight(1f),
@@ -1953,7 +2990,7 @@ private fun LinkScreen(
                 onDisconnect = onDisconnect,
             )
         } else if (state.appHandshakeComplete) {
-            ConnectedLinkDashboard(state, Modifier.weight(1f), onTestLink, onOpenContacts, onDisconnect)
+            ConnectedLinkDashboard(state, Modifier.weight(1f), onTestLink, onOpenContacts, onDisconnect, onToggleLocate)
         } else if (state.linkKind == LinkKind.BLUETOOTH) {
             BluetoothSetupDashboard(
                 state, Modifier.weight(1f), onBluetoothScan, onBluetoothHost,
@@ -1970,6 +3007,7 @@ private fun LinkScreen(
                 onConnect = onConnect,
                 onWifiDirectAssist = onWifiDirectAssist,
                 requestPermissions = requestPermissions,
+                onDisconnect = onDisconnect,
             )
         }
     }
@@ -2263,11 +3301,49 @@ private fun TransportSelector(selected: LinkKind, onSelect: (LinkKind) -> Unit) 
                 Spacer(Modifier.height(10.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
+                    val hubSelected = selected == LinkKind.HUB_WIFI
                     val wifiSelected = selected == LinkKind.WIFI_DIRECT
                     val btSelected = selected == LinkKind.BLUETOOTH
                     val loraSelected = selected == LinkKind.LORA
+
+                    // UNO Q Edge Hub Option
+                    Surface(
+                        onClick = { onSelect(LinkKind.HUB_WIFI) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(72.dp),
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (hubSelected) Color(0xFF047857) else PanelLifted,
+                        border = BorderStroke(
+                            1.dp,
+                            if (hubSelected) Color(0xFF047857) else GlassBorder,
+                        ),
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 6.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.Center,
+                        ) {
+                            Text(
+                                "Edge Hub",
+                                color = if (hubSelected) Color.White else Mist,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                if (hubSelected) "● Active" else "UNO Q AP",
+                                color = if (hubSelected) Color(0xFFA7F3D0) else Muted,
+                                fontSize = 8.sp,
+                                fontWeight = if (hubSelected) FontWeight.Bold else FontWeight.Normal,
+                                maxLines = 1,
+                            )
+                        }
+                    }
 
                     // Wi-Fi Direct Floating Glass Option
                     Surface(
@@ -2739,6 +3815,7 @@ private fun ConnectionSetupDashboard(
     onConnect: (DirectPeer) -> Unit,
     onWifiDirectAssist: () -> Unit,
     requestPermissions: () -> Unit,
+    onDisconnect: () -> Unit = {},
 ) {
     var showCompatibilityOptions by remember { mutableStateOf(false) }
     LazyColumn(
@@ -2746,7 +3823,7 @@ private fun ConnectionSetupDashboard(
         verticalArrangement = Arrangement.spacedBy(10.dp),
         contentPadding = PaddingValues(bottom = 96.dp),
     ) {
-        item { ConnectionProgressPanel(state, onConnect) }
+        item { ConnectionProgressPanel(state, onConnect, onDisconnect) }
         when {
             state.linkStatus == LinkStatus.UNSUPPORTED -> item {
                 SetupNotice("Physical phone required", "Android emulators cannot discover Wi‑Fi Direct devices.", Alert)
@@ -2986,6 +4063,7 @@ private fun ConnectedLinkDashboard(
     onTestLink: () -> Unit,
     onOpenContacts: () -> Unit,
     onDisconnect: () -> Unit,
+    onToggleLocate: () -> Unit = {},
 ) {
     val isBluetooth = state.linkKind == LinkKind.BLUETOOTH
     LazyColumn(
@@ -2996,6 +4074,15 @@ private fun ConnectedLinkDashboard(
         item {
             Text("Connection", color = Mist, fontSize = 24.sp, fontWeight = FontWeight.Bold)
             Text("Your private ${if (isBluetooth) "Bluetooth" else "Wi‑Fi Direct"} session is ready.", color = Muted, fontSize = 11.sp)
+        }
+        item {
+            LocateDeviceButton(
+                locateActive = state.locateActive,
+                proximityLevel = state.locateProximityLevel,
+                connected = state.appHandshakeComplete,
+                onToggleLocate = onToggleLocate,
+                modifier = Modifier.fillMaxWidth(),
+            )
         }
         item {
             LiquidGlassCard(
@@ -3287,7 +4374,7 @@ private fun RadarScanVisual(modifier: Modifier = Modifier, color: Color = Saffro
 }
 
 @Composable
-private fun ConnectionProgressPanel(state: AppUiState, onConnect: (DirectPeer) -> Unit) {
+private fun ConnectionProgressPanel(state: AppUiState, onConnect: (DirectPeer) -> Unit, onDisconnect: () -> Unit = {}) {
     val isConnected = state.linkStatus == LinkStatus.CONNECTED || state.appHandshakeComplete
     val isWorking = state.linkStatus == LinkStatus.SEARCHING
     val isUnsupported = state.linkStatus == LinkStatus.UNSUPPORTED
@@ -3365,6 +4452,27 @@ private fun ConnectionProgressPanel(state: AppUiState, onConnect: (DirectPeer) -
                 fontSize = 10.sp,
                 lineHeight = 14.sp,
             )
+
+            if (isConnected || isWorking || state.wifiGroupFormed || state.disasterRole == DisasterRole.RESCUE_STATION) {
+                Spacer(Modifier.height(10.dp))
+                Surface(
+                    onClick = onDisconnect,
+                    shape = RoundedCornerShape(10.dp),
+                    color = AlertGlass,
+                    border = BorderStroke(1.dp, AlertGlassBorder),
+                    modifier = Modifier.fillMaxWidth().height(36.dp),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            if (isConnected || state.wifiGroupFormed) "DISCONNECT CONNECTION" else "CANCEL SEARCH / STOP",
+                            color = Alert,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 11.sp,
+                            letterSpacing = 0.5.sp,
+                        )
+                    }
+                }
+            }
 
             if (isWorking) {
                 Spacer(Modifier.height(12.dp))
@@ -3693,7 +4801,13 @@ private fun MetricsScreen(
                         val rate = org.itantra.app.model.SpeechBitrate.bitsPerSecond(bytes, effDurationMs)
                         Text(String.format(Locale.US, "%.1f bps", rate), color = Aqua, fontSize = 32.sp, fontWeight = FontWeight.Black)
                         Text(String.format(Locale.US, "%d measured bytes × 8 ÷ %.3f speech seconds (%s)", bytes, effDurationMs / 1000.0, if (measured.direction == MessageDirection.SENT) "App TX" else "App RX"), color = Mist, fontSize = 12.sp)
-                        Text("Message ${measured.id.take(8)} · ${measured.state.name.lowercase()} · ${if (state.linkKind == LinkKind.BLUETOOTH) "Bluetooth" else "Wi‑Fi Direct"}", color = Muted, fontSize = 11.sp)
+                        val channelLabel = when (state.linkKind) {
+                            LinkKind.HUB_WIFI -> "UNO Q Hub"
+                            LinkKind.BLUETOOTH -> "Bluetooth"
+                            LinkKind.LORA -> "LoRa"
+                            LinkKind.WIFI_DIRECT -> "Wi‑Fi Direct"
+                        }
+                        Text("Message ${measured.id.take(8)} · ${measured.state.name.lowercase()} · $channelLabel", color = Muted, fontSize = 11.sp)
                         Text("Evidence: PCM sample duration + completed wire frames. Includes message framing, encryption when private, and app retries.", color = Muted, fontSize = 11.sp)
                         Text("NOT full-link bitrate: ACK/control, connection setup, TCP/IP and radio overhead excluded. Not an Opus comparison or proof of STCTS selection.", color = Muted, fontSize = 10.sp)
                     }
@@ -3788,9 +4902,10 @@ private fun MetricsScreen(
         }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                MetricCard("VOICE OUTPUT", if (state.lastTtsSynthesisMs == 0L) "Not used" else "${state.lastTtsSynthesisMs} ms", "Time to create spoken audio", healthAccent, Modifier.weight(1f))
+                MetricCard("VOICE OUTPUT", if (state.lastTtsSynthesisMs == 0L) "Not used" else "${state.lastTtsSynthesisMs} ms", state.ttsDetail.ifBlank { "Time to create spoken audio" }, healthAccent, Modifier.weight(1f))
                 MetricCard("SYNTHESIS RTF", if (state.lastTtsRtf == 0f) "Not tested" else String.format(Locale.US, "%.2fx", state.lastTtsRtf), "Real-time factor · <1.0x is faster than speech", healthSilver, Modifier.weight(1f))
             }
+            ModelMissingWarningBanner(state)
         }
         item {
             Text("DEVICE RESOURCES · DEMO TO JUDGES", color = healthAccent, fontSize = 9.sp, fontWeight = FontWeight.Black, letterSpacing = 1.2.sp)
@@ -4093,7 +5208,7 @@ private fun ReadinessRow(label: String, progress: Float, color: Color) {
 }
 
 @Composable
-private fun BottomNavigation(selected: AppScreen, onSelected: (AppScreen) -> Unit) {
+private fun BottomNavigation(selected: AppScreen, uiLanguage: String = "en", onSelected: (AppScreen) -> Unit) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
@@ -4113,16 +5228,16 @@ private fun BottomNavigation(selected: AppScreen, onSelected: (AppScreen) -> Uni
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                NavItem("Chats", selected == AppScreen.CONTACTS, Modifier.weight(1f)) { onSelected(AppScreen.CONTACTS) }
-                NavItem("Link", selected == AppScreen.LINK, Modifier.weight(1f)) { onSelected(AppScreen.LINK) }
-                NavItem("Health", selected == AppScreen.METRICS, Modifier.weight(1f)) { onSelected(AppScreen.METRICS) }
+                NavItem(UiStrings.get(UiStrings.TAB_CHATS, uiLanguage), "Chats", selected == AppScreen.CONTACTS, Modifier.weight(1f)) { onSelected(AppScreen.CONTACTS) }
+                NavItem(UiStrings.get(UiStrings.TAB_LINK, uiLanguage), "Link", selected == AppScreen.LINK, Modifier.weight(1f)) { onSelected(AppScreen.LINK) }
+                NavItem(UiStrings.get(UiStrings.TAB_HEALTH, uiLanguage), "Health", selected == AppScreen.METRICS, Modifier.weight(1f)) { onSelected(AppScreen.METRICS) }
             }
         }
     }
 }
 
 @Composable
-private fun NavItem(label: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+private fun NavItem(label: String, glyphType: String, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val isDark = IsDarkTheme
     val selectedTint = if (isDark) Color(0xFF0B111D) else Color.White
     val tint by animateColorAsState(if (selected) selectedTint else Muted, label = "navTint")
@@ -4138,7 +5253,7 @@ private fun NavItem(label: String, selected: Boolean, modifier: Modifier = Modif
             .padding(horizontal = 12.dp, vertical = 7.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        NavGlyph(label, tint)
+        NavGlyph(glyphType, tint)
         Spacer(Modifier.height(3.dp))
         Text(
             label,
@@ -4199,6 +5314,8 @@ private fun ProfileDialog(
     onSave: (String, LanguageOption) -> Unit,
 ) {
     var name by remember(currentName) { mutableStateOf(currentName) }
+    var selectedLanguage by remember(currentLanguage) { mutableStateOf(currentLanguage) }
+    var pickLanguageOpen by remember { mutableStateOf(false) }
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = Panel,
@@ -4206,7 +5323,7 @@ private fun ProfileDialog(
         title = { Text("Your iTantra identity", color = Mist, fontWeight = FontWeight.Bold) },
         text = {
             Column {
-                Text("This name is exchanged locally with nearby contacts. No account or internet is required.", color = Muted, fontSize = 11.sp)
+                Text("This name & preferred language are shared with nearby contacts offline.", color = Muted, fontSize = 11.sp)
                 Spacer(Modifier.height(12.dp))
                 OutlinedTextField(
                     value = name,
@@ -4222,11 +5339,42 @@ private fun ProfileDialog(
                     ),
                     modifier = Modifier.fillMaxWidth(),
                 )
+                Spacer(Modifier.height(12.dp))
+                Surface(
+                    onClick = { pickLanguageOpen = true },
+                    shape = RoundedCornerShape(14.dp),
+                    color = ChipBg,
+                    border = BorderStroke(1.dp, GlassBorder),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column {
+                            Text("Hear incoming messages in", color = Muted, fontSize = 10.sp)
+                            Text("${selectedLanguage.nativeName} (${selectedLanguage.englishName})", color = Mist, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        Text("CHANGE", color = Aqua, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
             }
         },
-        confirmButton = { TextButton(enabled = name.isNotBlank(), onClick = { onSave(name, currentLanguage) }) { Text("SAVE", color = PrimaryAction, fontWeight = FontWeight.Bold) } },
+        confirmButton = { TextButton(enabled = name.isNotBlank(), onClick = { onSave(name, selectedLanguage) }) { Text("SAVE", color = PrimaryAction, fontWeight = FontWeight.Bold) } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("CANCEL", color = Muted) } },
     )
+    if (pickLanguageOpen) {
+        LanguageDialog(
+            title = "I want to hear & read in",
+            selected = selectedLanguage,
+            onDismiss = { pickLanguageOpen = false },
+            onSelect = {
+                selectedLanguage = it
+                pickLanguageOpen = false
+            },
+        )
+    }
 }
 
 @Composable
@@ -4240,7 +5388,7 @@ private fun LanguageDialog(title: String, selected: LanguageOption, onDismiss: (
         text = {
             Column {
                 Text(
-                    "Eleven offline voice languages are installed. Zero internet needed for voice or translation.",
+                    "Eleven offline languages configured. Voice playback uses neural TTS packs where installed and warns clearly if a model is missing.",
                     color = Muted,
                     fontSize = 11.sp,
                     lineHeight = 15.sp,
@@ -4273,12 +5421,30 @@ private fun LanguageDialog(title: String, selected: LanguageOption, onDismiss: (
 }
 
 @Composable
-private fun EmergencyDialog(onDismiss: () -> Unit, onSend: (org.itantra.app.model.EmergencyPreset) -> Unit) {
+private fun EmergencyDialog(
+    onDismiss: () -> Unit,
+    onSend: (org.itantra.app.model.EmergencyPreset) -> Unit,
+    onSendCustom: (String) -> Unit = {},
+    uiLanguage: String = "en",
+) {
+    var showCustomDialog by remember { mutableStateOf(false) }
+
+    if (showCustomDialog) {
+        CustomSosDialog(
+            onDismiss = { showCustomDialog = false },
+            onSendCustom = { text ->
+                showCustomDialog = false
+                onSendCustom(text)
+            },
+            uiLanguage = uiLanguage,
+        )
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = Panel,
         shape = RoundedCornerShape(24.dp),
-        title = { Text("Priority alert", color = Alert, fontWeight = FontWeight.Black) },
+        title = { Text(UiStrings.get(UiStrings.BTN_SOS, uiLanguage), color = Alert, fontWeight = FontWeight.Black) },
         text = {
             Column {
                 Text("Sends immediately with highest transport priority across the offline mesh.", color = Muted, fontSize = 11.sp)
@@ -4287,6 +5453,37 @@ private fun EmergencyDialog(onDismiss: () -> Unit, onSend: (org.itantra.app.mode
                     Modifier.fillMaxWidth().height(420.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    item {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(14.dp),
+                            color = Color(0x33EF4444),
+                            border = BorderStroke(1.5.dp, Color(0xFFEF4444)),
+                            onClick = { showCustomDialog = true },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("✍️", fontSize = 18.sp)
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        UiStrings.get(UiStrings.CUSTOM_MESSAGE, uiLanguage),
+                                        color = Alert,
+                                        fontWeight = FontWeight.Bold,
+                                        fontSize = 13.sp
+                                    )
+                                    Spacer(Modifier.height(2.dp))
+                                    Text(
+                                        UiStrings.get(UiStrings.CUSTOM_MESSAGE_SUB, uiLanguage),
+                                        color = Mist,
+                                        fontSize = 11.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
                     items(EmergencyPresets) { preset ->
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
@@ -4309,6 +5506,320 @@ private fun EmergencyDialog(onDismiss: () -> Unit, onSend: (org.itantra.app.mode
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("CANCEL", color = Muted) } },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(UiStrings.get(UiStrings.BTN_CANCEL, uiLanguage), color = Muted) } },
     )
 }
+
+@Composable
+private fun CustomSosDialog(
+    onDismiss: () -> Unit,
+    onSendCustom: (String) -> Unit,
+    uiLanguage: String = "en",
+) {
+    var text by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Panel,
+        shape = RoundedCornerShape(24.dp),
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("🚨", fontSize = 18.sp)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    UiStrings.get(UiStrings.CUSTOM_SOS_TITLE, uiLanguage),
+                    color = Alert,
+                    fontWeight = FontWeight.Black
+                )
+            }
+        },
+        text = {
+            Column {
+                Text(
+                    "Enter your emergency message. Current GPS location and battery level will be automatically attached and broadcast at highest priority.",
+                    color = Muted,
+                    fontSize = 11.sp,
+                    lineHeight = 15.sp
+                )
+                Spacer(Modifier.height(12.dp))
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    placeholder = {
+                        Text(UiStrings.get(UiStrings.CUSTOM_SOS_HINT, uiLanguage), color = Muted, fontSize = 13.sp)
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 100.dp, max = 160.dp),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedTextColor = Mist,
+                        unfocusedTextColor = Mist,
+                        focusedBorderColor = Alert,
+                        unfocusedBorderColor = GlassBorder,
+                        focusedContainerColor = Color(0x1AEF4444),
+                        unfocusedContainerColor = Color(0x0DE5E7EB)
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    maxLines = 5,
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (text.isNotBlank()) {
+                        onSendCustom(text.trim())
+                    }
+                },
+                enabled = text.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = Alert,
+                    contentColor = Color.White,
+                    disabledContainerColor = Alert.copy(alpha = 0.3f),
+                    disabledContentColor = Color.White.copy(alpha = 0.5f)
+                ),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text(
+                    UiStrings.get(UiStrings.BTN_SEND_SOS, uiLanguage),
+                    fontWeight = FontWeight.Black,
+                    fontSize = 12.sp
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(
+                    UiStrings.get(UiStrings.BTN_CANCEL, uiLanguage),
+                    color = Muted,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+        }
+    )
+}
+
+@Composable
+private fun VerificationEvidenceDialog(
+    evidence: org.itantra.app.verification.VerificationEvidence,
+    onDismiss: () -> Unit,
+    uiLanguage: String = "en",
+) {
+    val statusColor = when (evidence.status) {
+        org.itantra.app.verification.VerificationStatus.CORROBORATED -> Color(0xFF10B981)
+        org.itantra.app.verification.VerificationStatus.CREDIBLE -> Color(0xFF10B981)
+        org.itantra.app.verification.VerificationStatus.UNVERIFIED -> Color(0xFFF59E0B)
+        org.itantra.app.verification.VerificationStatus.SUSPICIOUS -> Color(0xFFEF4444)
+    }
+
+    val statusIcon = when (evidence.status) {
+        org.itantra.app.verification.VerificationStatus.CORROBORATED -> "✅"
+        org.itantra.app.verification.VerificationStatus.CREDIBLE -> "🟢"
+        org.itantra.app.verification.VerificationStatus.UNVERIFIED -> "🟡"
+        org.itantra.app.verification.VerificationStatus.SUSPICIOUS -> "⚠️"
+    }
+
+    val statusText = when (evidence.status) {
+        org.itantra.app.verification.VerificationStatus.CORROBORATED -> UiStrings.get(UiStrings.STATUS_CORROBORATED, uiLanguage)
+        org.itantra.app.verification.VerificationStatus.CREDIBLE -> UiStrings.get(UiStrings.STATUS_CREDIBLE, uiLanguage)
+        org.itantra.app.verification.VerificationStatus.UNVERIFIED -> UiStrings.get(UiStrings.STATUS_UNVERIFIED, uiLanguage)
+        org.itantra.app.verification.VerificationStatus.SUSPICIOUS -> UiStrings.get(UiStrings.STATUS_SUSPICIOUS, uiLanguage)
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Panel,
+        shape = RoundedCornerShape(24.dp),
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(statusIcon, fontSize = 20.sp)
+                Spacer(Modifier.width(8.dp))
+                Column {
+                    Text(
+                        UiStrings.get(UiStrings.VERIFICATION_TITLE, uiLanguage),
+                        color = Mist,
+                        fontWeight = FontWeight.Black,
+                        fontSize = 17.sp
+                    )
+                    Text(
+                        statusText,
+                        color = statusColor,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (evidence.summary.isNotBlank()) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = statusColor.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, statusColor.copy(alpha = 0.35f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = evidence.summary,
+                            color = Mist,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            lineHeight = 16.sp,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+
+                // Node Stats Row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    EvidenceStatCard(
+                        title = UiStrings.get(UiStrings.SUPPORTING_REPORTS, uiLanguage),
+                        value = "${evidence.supportingReportsCount}",
+                        accentColor = Color(0xFF10B981),
+                        modifier = Modifier.weight(1f)
+                    )
+                    EvidenceStatCard(
+                        title = UiStrings.get(UiStrings.CONTRADICTING_REPORTS, uiLanguage),
+                        value = "${evidence.contradictingReportsCount}",
+                        accentColor = if (evidence.contradictingReportsCount > 0) Color(0xFFEF4444) else Muted,
+                        modifier = Modifier.weight(1f)
+                    )
+                    EvidenceStatCard(
+                        title = UiStrings.get(UiStrings.INDEPENDENT_SENDERS, uiLanguage),
+                        value = "${evidence.independentSendersCount}",
+                        accentColor = Color(0xFF3B82F6),
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                // Corroborating snippets
+                if (evidence.supportingSnippets.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0x0F10B981))
+                            .padding(8.dp)
+                    ) {
+                        Text("Cross-node Confirmations", color = Color(0xFF10B981), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.height(4.dp))
+                        evidence.supportingSnippets.forEach { snippet ->
+                            Text("• $snippet", color = Mist, fontSize = 11.sp, lineHeight = 14.sp)
+                        }
+                    }
+                }
+
+                // Contradicting snippets
+                if (evidence.contradictingSnippets.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0x0FEF4444))
+                            .padding(8.dp)
+                    ) {
+                        Text("Conflicting Reports", color = Color(0xFFEF4444), fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.height(4.dp))
+                        evidence.contradictingSnippets.forEach { snippet ->
+                            Text("• $snippet", color = Mist, fontSize = 11.sp, lineHeight = 14.sp)
+                        }
+                    }
+                }
+
+                // Timestamp & Staleness
+                EvidenceDetailRow(
+                    label = "Timestamp & Drift",
+                    value = evidence.timestampStatus,
+                    isWarning = evidence.isPossiblyOutdated
+                )
+
+                // Location Consistency
+                EvidenceDetailRow(
+                    label = UiStrings.get(UiStrings.LOCATION_CONSISTENCY, uiLanguage),
+                    value = evidence.locationConsistency,
+                    isWarning = evidence.locationConsistency.contains("Inconsistent", ignoreCase = true)
+                )
+
+                // Duplicate & Relay
+                EvidenceDetailRow(
+                    label = "Relay / Repetition Audit",
+                    value = evidence.duplicateStatus,
+                    isWarning = evidence.duplicateStatus.contains("duplicate", ignoreCase = true)
+                )
+
+                // Offline AI Semantic Assessment
+                EvidenceDetailRow(
+                    label = "Offline AI Semantic Model",
+                    value = evidence.aiAssessment,
+                    isWarning = false
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("CLOSE", color = PrimaryAction, fontWeight = FontWeight.Bold)
+            }
+        }
+    )
+}
+
+@Composable
+private fun EvidenceStatCard(
+    title: String,
+    value: String,
+    accentColor: Color,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(10.dp),
+        color = Color(0x0DFFFFFF),
+        border = BorderStroke(1.dp, GlassBorder),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(value, color = accentColor, fontSize = 16.sp, fontWeight = FontWeight.Black)
+            Spacer(Modifier.height(2.dp))
+            Text(title, color = Muted, fontSize = 8.sp, maxLines = 1, textAlign = TextAlign.Center)
+        }
+    }
+}
+
+@Composable
+private fun EvidenceDetailRow(
+    label: String,
+    value: String,
+    isWarning: Boolean
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (isWarning) Color(0x14EF4444) else Color(0x08FFFFFF))
+            .padding(8.dp)
+    ) {
+        Text(
+            label,
+            color = if (isWarning) Alert else Muted,
+            fontSize = 9.sp,
+            fontWeight = FontWeight.Bold
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            value,
+            color = if (isWarning) Alert else Mist,
+            fontSize = 11.sp,
+            lineHeight = 14.sp
+        )
+    }
+}
+

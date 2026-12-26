@@ -8,6 +8,7 @@ import java.security.KeyPair
 import java.security.KeyPairGenerator
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.security.Signature
 import java.security.spec.PKCS8EncodedKeySpec
 import java.security.spec.X509EncodedKeySpec
 import javax.crypto.Cipher
@@ -65,23 +66,49 @@ class NodeCrypto(
         .getInstance("SHA-256")
         .digest(sharedSecret + "iTantra-sealed-v1".toByteArray() + context.toByteArray())
 
+    /** Signs a canonical authentication payload using this device's persistent EC P-256 private key. */
+    fun signAuthProof(payload: String): String {
+        val signature = Signature.getInstance("SHA256withECDSA").apply {
+            initSign(keyPair.private)
+            update(payload.toByteArray(StandardCharsets.UTF_8))
+        }
+        return encode(signature.sign())
+    }
+
+    /** Verifies an ECDSA SHA-256 proof signature against the supplied Base64 X.509 EC public key. */
+    fun verifyAuthProof(payload: String, signatureBase64: String, signerPublicKeyBase64: String = publicKey): Boolean =
+        runCatching {
+            val signer = KeyFactory.getInstance("EC").generatePublic(X509EncodedKeySpec(decode(signerPublicKeyBase64)))
+            val signature = Signature.getInstance("SHA256withECDSA").apply {
+                initVerify(signer)
+                update(payload.toByteArray(StandardCharsets.UTF_8))
+            }
+            signature.verify(decode(signatureBase64))
+        }.getOrDefault(false)
+
     private fun loadOrCreate(context: Context?, identityStore: String): KeyPair {
         if (context != null) {
             val preferences = context.getSharedPreferences(identityStore, Context.MODE_PRIVATE)
-            val storedPrivate = preferences.getString("ec-private", null)
+            val storedPrivateRaw = preferences.getString("ec-private", null)
+            val storedPrivate = KeystoreSecretBox.unwrap(storedPrivateRaw)
             val storedPublic = preferences.getString("ec-public", null)
             if (storedPrivate != null && storedPublic != null) {
                 runCatching {
                     val factory = KeyFactory.getInstance("EC")
-                    return KeyPair(
+                    val kp = KeyPair(
                         factory.generatePublic(X509EncodedKeySpec(decode(storedPublic))),
                         factory.generatePrivate(PKCS8EncodedKeySpec(decode(storedPrivate))),
                     )
+                    if (!KeystoreSecretBox.isWrapped(storedPrivateRaw) && KeystoreSecretBox.isHardwareKeystoreAvailable()) {
+                        preferences.edit().putString("ec-private", KeystoreSecretBox.wrap(storedPrivate)).apply()
+                    }
+                    return kp
                 }
             }
             val generated = KeyPairGenerator.getInstance("EC").apply { initialize(256) }.generateKeyPair()
+            val encodedPrivate = encode(generated.private.encoded)
             preferences.edit()
-                .putString("ec-private", encode(generated.private.encoded))
+                .putString("ec-private", KeystoreSecretBox.wrap(encodedPrivate))
                 .putString("ec-public", encode(generated.public.encoded))
                 .apply()
             return generated

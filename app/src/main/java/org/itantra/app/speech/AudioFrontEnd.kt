@@ -96,8 +96,8 @@ class AdaptiveVoiceDetector {
         if (framesSeen <= 8 && rms < 1_200) {
             noiseFloor = noiseFloor * .72f + rms.coerceAtLeast(40) * .28f
         }
-        val rmsThreshold = max(180f, noiseFloor * 2.05f)
-        val peakThreshold = max(760f, noiseFloor * 5.2f)
+        val rmsThreshold = max(90f, noiseFloor * 1.55f)
+        val peakThreshold = max(380f, noiseFloor * 3.5f)
         val candidate = rms >= rmsThreshold || (peak >= peakThreshold && rms >= noiseFloor * 1.35f)
 
         if (candidate) {

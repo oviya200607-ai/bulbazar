@@ -3,6 +3,7 @@ package org.itantra.app.transport
 import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothServerSocket
@@ -13,6 +14,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.ParcelUuid
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -31,6 +33,7 @@ import org.itantra.wire.SessionWire
 import android.util.Log
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.PriorityBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -44,17 +47,15 @@ class BluetoothTransport(private val context: Context) {
         private const val SERVICE_NAME = "iTantra Offline Link"
     }
 
+    var onBluetoothEnableRequired: (() -> Unit)? = null
+
     private val adapter = (context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val nodeId = context.getSharedPreferences("itantra-node", Context.MODE_PRIVATE).let { preferences ->
-        preferences.getString("node-id", null) ?: UUID.randomUUID().toString().take(8).also {
-            preferences.edit().putString("node-id", it).apply()
-        }
-    }
+    val nodeId = HubWifiTransport.loadPersistentNodeId(context)
     private var nodeName = context.getSharedPreferences("itantra-profile", Context.MODE_PRIVATE)
         .getString("display-name", null)?.takeIf { it.isNotBlank() }
         ?: "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "iTantra phone" }
-    private var preferredLanguage = "hi"
+    private var preferredLanguage = "en"
     private val crypto = NodeCrypto(context)
     private val deduplicator = MessageDeduplicator()
     private val sequence = AtomicLong()
@@ -81,6 +82,12 @@ class BluetoothTransport(private val context: Context) {
     val probeResults = _probeResults.asSharedFlow()
     private val _messageTxBytes = MutableStateFlow<Map<String, Long>>(emptyMap())
     val messageTxBytes = _messageTxBytes.asStateFlow()
+    private val _incomingImageChunks = MutableSharedFlow<ImageChunkPacket>(extraBufferCapacity = 1024)
+    val incomingImageChunks = _incomingImageChunks.asSharedFlow()
+    private val _imageAcks = MutableSharedFlow<ImageAckPacket>(extraBufferCapacity = 1024)
+    val imageAcks = _imageAcks.asSharedFlow()
+    private val _locateEvents = MutableSharedFlow<WireFrame.LocateControl>(extraBufferCapacity = 32)
+    val locateEvents = _locateEvents.asSharedFlow()
 
     @Synchronized private fun recordMessageWrite(raw: String, bytes: Int, messageId: String? = null) {
         val id = messageId ?: if (org.itantra.wire.SnetraPacketCodec.isSnetraPacket(raw)) {
@@ -121,7 +128,7 @@ class BluetoothTransport(private val context: Context) {
         private var readerJob: Job? = null
         var remoteNodeId: String? = null
         var remoteName: String = safeDeviceName(socket.remoteDevice)
-        var remoteLanguage: String = "hi"
+        var remoteLanguage: String = "en"
         var remotePublicKey: String? = null
         @Volatile var compactWire = false
         @Volatile var sessionWire = false
@@ -151,7 +158,21 @@ class BluetoothTransport(private val context: Context) {
                 try {
                     val input = DataInputStream(socket.inputStream)
                     while (isActive && socket.isConnected) {
-                        handleFrame(this@Session, MessageCodec.decodeFrame(wire.read(input, sessionWire)))
+                        val wireBytes = try {
+                            wire.read(input, sessionWire)
+                        } catch (e: IOException) {
+                            throw e // Genuine socket closure/stream drop
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Bluetooth wire sequence/format error: ${e.message}; resetting session wire and requesting hello")
+                            wire.reset()
+                            sendHello()
+                            continue
+                        }
+                        try {
+                            handleFrame(this@Session, MessageCodec.decodeFrame(wireBytes))
+                        } catch (error: Exception) {
+                            Log.w(TAG, "Bluetooth frame decode/handling warning: ${error.message ?: error.javaClass.simpleName}")
+                        }
                     }
                 } catch (_: Exception) {
                 } finally {
@@ -177,12 +198,29 @@ class BluetoothTransport(private val context: Context) {
                 BluetoothDevice.ACTION_FOUND, BluetoothDevice.ACTION_NAME_CHANGED -> {
                     intent.bluetoothDevice()?.let { device ->
                         val extraName = intent.getStringExtra(BluetoothDevice.EXTRA_NAME)
-                        addPeer(device, extraName)
+                        @Suppress("DEPRECATION")
+                        val extraUuids = if (Build.VERSION.SDK_INT >= 33) {
+                            intent.getParcelableArrayListExtra(BluetoothDevice.EXTRA_UUID, ParcelUuid::class.java)
+                        } else {
+                            intent.getParcelableArrayExtra(BluetoothDevice.EXTRA_UUID)?.filterIsInstance<ParcelUuid>()
+                        }
+                        addPeer(device, extraName, extraUuids)
+                    }
+                }
+                BluetoothDevice.ACTION_UUID -> {
+                    intent.bluetoothDevice()?.let { device ->
+                        @Suppress("DEPRECATION")
+                        val extraUuids = if (Build.VERSION.SDK_INT >= 33) {
+                            intent.getParcelableArrayListExtra(BluetoothDevice.EXTRA_UUID, ParcelUuid::class.java)
+                        } else {
+                            intent.getParcelableArrayExtra(BluetoothDevice.EXTRA_UUID)?.filterIsInstance<ParcelUuid>()
+                        }
+                        addPeer(device, uuids = extraUuids)
                     }
                 }
                 BluetoothAdapter.ACTION_DISCOVERY_FINISHED -> if (_state.value.status == DirectLinkStatus.DISCOVERING) {
                     _state.value = _state.value.copy(
-                        detail = if (_peers.value.isEmpty()) "No phones found · make Phone B visible, then scan again"
+                        detail = if (_peers.value.isEmpty()) "No compatible iTantra phones found · make Phone B visible, then scan again"
                         else "Choose Phone B from the list",
                     )
                 }
@@ -198,6 +236,7 @@ class BluetoothTransport(private val context: Context) {
         val filter = IntentFilter().apply {
             addAction(BluetoothDevice.ACTION_FOUND)
             addAction(BluetoothDevice.ACTION_NAME_CHANGED)
+            addAction(BluetoothDevice.ACTION_UUID)
             addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED)
             addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
         }
@@ -213,12 +252,15 @@ class BluetoothTransport(private val context: Context) {
     fun discover() {
         val currentAdapter = adapter ?: return unsupported()
         if (!hasPermission()) return fail("Nearby Bluetooth permission missing")
-        if (!currentAdapter.isEnabled) return fail("Turn on Bluetooth, then scan again")
+        if (!currentAdapter.isEnabled) {
+            onBluetoothEnableRequired?.invoke()
+            return fail("Turn on Bluetooth, then scan again")
+        }
         start()
         discovered.clear()
-        currentAdapter.bondedDevices.orEmpty().forEach(::addPeer)
+        currentAdapter.bondedDevices.orEmpty().forEach { addPeer(it) }
         currentAdapter.cancelDiscovery()
-        _state.value = DirectLinkState(DirectLinkStatus.DISCOVERING, detail = "Scanning for visible and paired phones…")
+        _state.value = DirectLinkState(DirectLinkStatus.DISCOVERING, detail = "Scanning for visible and paired iTantra phones…")
         if (!currentAdapter.startDiscovery()) fail("Bluetooth scan could not start")
     }
 
@@ -226,7 +268,10 @@ class BluetoothTransport(private val context: Context) {
     fun host() {
         val currentAdapter = adapter ?: return unsupported()
         if (!hasPermission()) return fail("Nearby Bluetooth permission missing")
-        if (!currentAdapter.isEnabled) return fail("Turn on Bluetooth before waiting for a connection")
+        if (!currentAdapter.isEnabled) {
+            onBluetoothEnableRequired?.invoke()
+            return fail("Turn on Bluetooth before waiting for a connection")
+        }
         start()
         runCatching { serverSocket?.close() }
         serverSocket = null
@@ -261,7 +306,10 @@ class BluetoothTransport(private val context: Context) {
     fun connect(peer: DirectPeer) {
         val currentAdapter = adapter ?: return unsupported()
         if (!hasPermission()) return fail("Nearby Bluetooth permission missing")
-        if (!currentAdapter.isEnabled) return fail("Turn on Bluetooth before connecting")
+        if (!currentAdapter.isEnabled) {
+            onBluetoothEnableRequired?.invoke()
+            return fail("Turn on Bluetooth before connecting")
+        }
         start()
         currentAdapter.cancelDiscovery()
         runCatching { serverSocket?.close() }
@@ -280,16 +328,20 @@ class BluetoothTransport(private val context: Context) {
             var lastError: Exception? = null
             for (attempt in 1..4) {
                 if (!isActive) return@launch
+                runCatching { currentAdapter.cancelDiscovery() }
+                var candidateSocket: BluetoothSocket? = null
                 val result = runCatching {
                     val device = currentAdapter.getRemoteDevice(peer.address)
-                    device.createRfcommSocketToServiceRecord(SERVICE_UUID).apply {
-                        connect()
-                    }
+                    val socket = device.createRfcommSocketToServiceRecord(SERVICE_UUID)
+                    candidateSocket = socket
+                    socket.connect()
+                    socket
                 }
                 if (result.isSuccess) {
                     connectedSocket = result.getOrNull()
                     break
                 }
+                runCatching { candidateSocket?.close() }
                 lastError = result.exceptionOrNull() as? Exception
                 Log.w(TAG, "Bluetooth connect attempt $attempt failed: ${lastError?.message}")
                 if (attempt < 4) {
@@ -334,6 +386,18 @@ class BluetoothTransport(private val context: Context) {
         return true
     }
 
+    fun sendImageChunk(chunk: ImageChunkPacket): Boolean {
+        val active = session ?: return false
+        active.enqueue(RescueImageCodec.encodeChunkToWire(chunk), false)
+        return true
+    }
+
+    fun sendImageAck(ack: ImageAckPacket): Boolean {
+        val active = session ?: return false
+        active.enqueue(RescueImageCodec.encodeAckToWire(ack), false)
+        return true
+    }
+
     fun sendReadReceipts(messageIds: Collection<String>) {
         val active = session ?: return
         messageIds.distinct().forEach { active.enqueue(MessageCodec.encodeReadReceipt(it), true) }
@@ -343,6 +407,61 @@ class BluetoothTransport(private val context: Context) {
         val active = session?.takeIf { it.remoteNodeId != null } ?: return false
         active.enqueue(MessageCodec.encodeProbe(UUID.randomUUID().toString(), System.currentTimeMillis()), true)
         return true
+    }
+
+    fun sendLocateControl(
+        action: String,
+        sessionId: String,
+        rssi: Int? = null,
+        timestampMs: Long = System.currentTimeMillis(),
+    ): Boolean {
+        val active = session ?: return false
+        val raw = MessageCodec.encodeLocateControl(action, sessionId, nodeId, rssi, timestampMs)
+        active.enqueue(raw, emergency = true)
+        return true
+    }
+
+    private var gattClient: android.bluetooth.BluetoothGatt? = null
+
+    @SuppressLint("MissingPermission")
+    fun startRssiSampling(onRssi: (Int) -> Unit) {
+        val device = session?.socket?.remoteDevice ?: return
+        if (gattClient == null) {
+            val callback = object : android.bluetooth.BluetoothGattCallback() {
+                override fun onConnectionStateChange(gatt: android.bluetooth.BluetoothGatt?, status: Int, newState: Int) {
+                    if (newState == android.bluetooth.BluetoothProfile.STATE_CONNECTED) {
+                        gatt?.readRemoteRssi()
+                    }
+                }
+                override fun onReadRemoteRssi(gatt: android.bluetooth.BluetoothGatt?, rssi: Int, status: Int) {
+                    if (status == android.bluetooth.BluetoothGatt.GATT_SUCCESS) {
+                        onRssi(rssi)
+                    }
+                }
+            }
+            gattClient = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_AUTO)
+                } else {
+                    device.connectGatt(context, false, callback)
+                }
+            }.getOrNull()
+        }
+        runCatching { gattClient?.readRemoteRssi() }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun requestRssiSample() {
+        runCatching { gattClient?.readRemoteRssi() }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun stopRssiSampling() {
+        runCatching {
+            gattClient?.disconnect()
+            gattClient?.close()
+        }
+        gattClient = null
     }
 
     fun updatePreferredLanguage(languageCode: String) {
@@ -370,9 +489,17 @@ class BluetoothTransport(private val context: Context) {
 
     @SuppressLint("MissingPermission")
     private fun attach(socket: BluetoothSocket, isHost: Boolean) {
-        session?.close()
+        val existing = session
+        if (existing != null && runCatching { existing.socket.isConnected }.getOrDefault(false) && _state.value.status == DirectLinkStatus.CONNECTED) {
+            if (socket != existing.socket) {
+                runCatching { socket.close() }
+            }
+            return
+        }
+        existing?.close()
         val newSession = Session(socket)
         session = newSession
+        adapter?.let { runCatching { it.cancelDiscovery() } }
         _state.value = DirectLinkState(
             DirectLinkStatus.CONNECTING,
             peerName = safeDeviceName(socket.remoteDevice),
@@ -396,6 +523,7 @@ class BluetoothTransport(private val context: Context) {
                 source.remoteName = frame.name
                 source.remoteLanguage = frame.languageCode
                 source.remotePublicKey = frame.publicKey
+                adapter?.let { runCatching { it.cancelDiscovery() } }
                 _contacts.value = listOf(
                     DirectContact(
                         frame.nodeId,
@@ -433,12 +561,68 @@ class BluetoothTransport(private val context: Context) {
             is WireFrame.ProbeReply -> _probeResults.emit((System.currentTimeMillis() - frame.sentAtMs).coerceAtLeast(0))
             is WireFrame.Directory -> Unit
             is WireFrame.SpeechCompletion -> Unit
+            is WireFrame.ImageChunk -> {
+                _incomingImageChunks.tryEmit(frame.packet)
+                source.enqueue(RescueImageCodec.encodeAckToWire(ImageAckPacket(frame.packet.transferId, frame.packet.chunkIndex, nodeId, frame.packet.senderId)), false)
+            }
+            is WireFrame.ImageAck -> _imageAcks.tryEmit(frame.packet)
+            is WireFrame.LocateControl -> _locateEvents.emit(frame)
+            is WireFrame.Disconnect -> {
+                Log.i(TAG, "Remote requested disconnect: ${frame.reason}")
+                source.close()
+            }
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun addPeer(device: BluetoothDevice, extraName: String? = null) {
+    private fun isCompatibleITantraDevice(
+        device: BluetoothDevice,
+        extraName: String?,
+        extraUuids: List<ParcelUuid>?,
+    ): Boolean {
+        val majorClass = runCatching { device.bluetoothClass?.majorDeviceClass }.getOrNull()
+        if (majorClass != null) {
+            when (majorClass) {
+                BluetoothClass.Device.Major.AUDIO_VIDEO,
+                BluetoothClass.Device.Major.WEARABLE,
+                BluetoothClass.Device.Major.PERIPHERAL,
+                BluetoothClass.Device.Major.IMAGING -> return false
+            }
+        }
+
+        val name = extraName ?: runCatching { device.name }.getOrNull()
+        if (name != null && name.contains("iTantra", ignoreCase = true)) {
+            return true
+        }
+
+        val targetUuid = ParcelUuid(SERVICE_UUID)
+        if (extraUuids?.any { it == targetUuid } == true) return true
+        val deviceUuids = runCatching { device.uuids }.getOrNull()
+        if (deviceUuids?.any { it == targetUuid } == true) return true
+
+        val address = runCatching { device.address }.getOrNull()
+        if (address != null && _contacts.value.any { it.id == address || it.name.equals(name, ignoreCase = true) }) {
+            return true
+        }
+
+        return false
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun addPeer(
+        device: BluetoothDevice,
+        extraName: String? = null,
+        uuids: List<ParcelUuid>? = null,
+    ) {
         val address = runCatching { device.address }.getOrNull() ?: return
+        if (!isCompatibleITantraDevice(device, extraName, uuids)) {
+            val hasUuids = uuids?.isNotEmpty() == true || runCatching { device.uuids?.isNotEmpty() == true }.getOrDefault(false)
+            if (!hasUuids) {
+                runCatching { device.fetchUuidsWithSdp() }
+            }
+            return
+        }
+
         val bonded = runCatching { device.bondState == BluetoothDevice.BOND_BONDED }.getOrDefault(false)
         val name = extraName?.takeIf { it.isNotBlank() } ?: safeDeviceName(device)
         val existing = discovered[address]
@@ -461,12 +645,16 @@ class BluetoothTransport(private val context: Context) {
     private fun onSessionClosed(closed: Session) {
         if (session !== closed) return
         session = null
+        stopRssiSampling()
+        _locateEvents.tryEmit(WireFrame.LocateControl(action = "STOP", sessionId = "", originId = "system"))
         _contacts.value = emptyList()
         _state.value = DirectLinkState(detail = "Bluetooth disconnected · reconnect from the Link page")
     }
 
     @SuppressLint("MissingPermission")
     private fun disconnect(reason: String) {
+        stopRssiSampling()
+        _locateEvents.tryEmit(WireFrame.LocateControl(action = "STOP", sessionId = "", originId = "system"))
         adapter?.let { runCatching { it.cancelDiscovery() } }
         connectJob?.cancel()
         serverJob?.cancel()

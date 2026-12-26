@@ -30,9 +30,19 @@ val OfflineVoiceLanguages = listOf("en", "hi", "ta", "te", "kn", "ml", "bn", "mr
 
 enum class MessagePriority { NORMAL, EMERGENCY }
 enum class MessageDirection { SENT, RECEIVED, SYSTEM }
-enum class DeliveryState { QUEUED, EXTERNAL_HANDOFF, SENT, ACKNOWLEDGED, READ, SPOKEN }
+enum class DeliveryState {
+    QUEUED,
+    EXTERNAL_HANDOFF,
+    SENT,
+    HUB_RECEIVED,
+    QUEUED_FOR_RECIPIENT,
+    ACKNOWLEDGED,
+    READ,
+    SPOKEN,
+    FAILED,
+}
 enum class ConversationMode { PUSH_TO_TALK, CONTINUOUS }
-enum class LinkKind { WIFI_DIRECT, BLUETOOTH, LORA }
+enum class LinkKind { HUB_WIFI, WIFI_DIRECT, BLUETOOTH, LORA }
 
 enum class SemanticIntent(val wireCode: Int, val displayName: String) {
     UNKNOWN(0, "Unclassified speech"),
@@ -60,8 +70,11 @@ data class SemanticPayload(
     val compactBytes: Int = 0,
 )
 
+fun generateUniqueMessageId(): String =
+    "MSG-${UUID.randomUUID().toString().replace("-", "").take(12).uppercase()}"
+
 data class RadioMessage(
-    val id: String = UUID.randomUUID().toString(),
+    val id: String = generateUniqueMessageId(),
     val text: String,
     val sourceLanguage: String,
     val targetLanguage: String,
@@ -83,24 +96,42 @@ data class RadioMessage(
     /** Current-process socket writes only; never inferred from serialized message size. */
     val measuredWifiTxBytes: Long? = null,
     val recordedDurationMs: Int = 0,
+    val imageUri: String? = null,
+    val transferProgress: Float? = null,
+    val transferStatus: String? = null,
+    val conversationId: String? = null,
+    val replyToMessageId: String? = null,
+    val attachmentId: String? = null,
+    val mediaUrl: String? = null,
+    val mediaMimeType: String? = null,
+    val messageType: String? = null,
+    val senderRole: String? = null,
+    val deliveredCount: Int = 0,
+    val readCount: Int = 0,
+    val totalTargets: Int = 0,
 )
 
-fun List<RadioMessage>.conversationWith(contactId: String?, contactName: String? = null): List<RadioMessage> = filter { message ->
+fun List<RadioMessage>.conversationWith(
+    contactId: String?,
+    @Suppress("UNUSED_PARAMETER") contactName: String? = null,
+    conversationId: String? = null,
+): List<RadioMessage> = filter { message ->
     when (message.direction) {
         MessageDirection.SENT -> {
             if (contactId == null || contactId == "*") {
                 message.recipientId == null || message.recipientId == "*"
             } else {
                 message.recipientId == contactId ||
-                    (contactName != null && message.recipientName.isNotBlank() && message.recipientName.equals(contactName, ignoreCase = true))
+                    (!conversationId.isNullOrBlank() && message.conversationId == conversationId)
             }
         }
         MessageDirection.RECEIVED -> {
             if (contactId == null || contactId == "*") {
                 message.recipientId == null || message.recipientId == "*"
             } else {
-                (message.senderId == contactId || (contactName != null && message.senderName.isNotBlank() && message.senderName.equals(contactName, ignoreCase = true))) &&
-                    message.recipientId != null && message.recipientId != "*"
+                (message.recipientId != null && message.recipientId != "*") &&
+                    (message.senderId == contactId ||
+                        (!conversationId.isNullOrBlank() && message.conversationId == conversationId))
             }
         }
         MessageDirection.SYSTEM -> false
@@ -126,6 +157,8 @@ val EmergencyPresets = listOf(
         "bn" to "আমার অবস্থানে জরুরি চিকিৎসা সহায়তা প্রয়োজন।",
         "mr" to "माझ्या ठिकाणी तातडीने वैद्यकीय मदतीची गरज आहे.",
         "gu" to "મારા સ્થાન પર તાત્કાલિક તબીબી સહાયની જરૂર છે.",
+        "pa" to "ਮੇਰੇ ਸਥਾਨ 'ਤੇ ਤੁਰੰਤ ਡਾਕਟਰੀ ਸਹਾਇਤਾ ਦੀ ਲੋੜ ਹੈ।",
+        "or" to "ମୋ ସ୍ଥାନରେ ତୁରନ୍ତ ଚିକିତ୍ସା ସହାୟତା ଆବଶ୍ୟକ।",
     )),
     EmergencyPreset("Fire / Smoke Hazard", "Active fire emergency. Evacuate area and send fire rescue.", 2, mapOf(
         "hi" to "आग लगी है। क्षेत्र खाली करें और अग्निशमन सहायता भेजें।",
@@ -136,6 +169,8 @@ val EmergencyPresets = listOf(
         "bn" to "আগুন লেগেছে। এলাকা খালি করুন এবং দমকল পাঠান।",
         "mr" to "आग लागली आहे. परिसर रिकामा करा आणि मदत पाठवा.",
         "gu" to "આગ લાગી છે. વિસ્તાર ખાલી કરો અને ફાયર રેસ્ક્યુ મોકલો.",
+        "pa" to "ਅੱਗ ਲੱਗੀ ਹੈ। ਖੇਤਰ ਖਾਲੀ ਕਰੋ ਅਤੇ ਫਾਇਰ ਬ੍ਰਿਗੇਡ ਭੇਜੋ।",
+        "or" to "ଅଗ୍ନିକାଣ୍ଡ ହୋଇଛି। ଅଞ୍ଚଳ ଖାଲି କରି ଦମକଳ ପଠାନ୍ତୁ।",
     )),
     EmergencyPreset("People Trapped", "People are trapped under debris. Immediate rescue equipment needed.", 3, mapOf(
         "hi" to "मलबे के नीचे लोग फँसे हुए हैं। तत्काल बचाव उपकरण की आवश्यकता है।",
@@ -146,6 +181,8 @@ val EmergencyPresets = listOf(
         "bn" to "ধ্বংসস্তূপের নিচে মানুষ আটকে আছে। অবিলম্বে উদ্ধার সরঞ্জাম প্রয়োজন।",
         "mr" to "ढिगाऱ्याखाली लोक अडकले आहेत. तातडीने बचाव साधनांची गरज आहे.",
         "gu" to "કાટમાળ નીચે લોકો ફસાયા છે. તાત્કાલિક બચાવ સાધનોની જરૂર છે.",
+        "pa" to "ਮਲਬੇ ਹੇਠ ਲੋਕ ਫਸੇ ਹੋਏ ਹਨ। ਤੁਰੰਤ ਬਚਾਅ ਉਪਕਰਣਾਂ ਦੀ ਲੋੜ ਹੈ।",
+        "or" to "ଭଗ୍ନାବଶେଷ ତଳେ ଲୋକମାନେ ଫସିଛନ୍ତି। ତୁରନ୍ତ ଉଦ୍ଧାର ଉପକରଣ ଆବଶ୍ୟକ।",
     )),
     EmergencyPreset("Clean Drinking Water", "Safe drinking water is urgently required for survival.", 4, mapOf(
         "hi" to "स्वच्छ पेयजल की तत्काल आवश्यकता है।",
@@ -156,6 +193,8 @@ val EmergencyPresets = listOf(
         "bn" to "বিশুদ্ধ পানীয় জল জরুরিভাবে প্রয়োজন।",
         "mr" to "पिण्याच्या पाण्याची तातडीची गरज आहे.",
         "gu" to "પીવાના શુદ્ધ પાણીની તાકીદે જરૂર છે.",
+        "pa" to "ਪੀਣ ਵਾਲੇ ਸਾਫ਼ ਪਾਣੀ ਦੀ ਤੁਰੰਤ ਲੋੜ ਹੈ।",
+        "or" to "ବିଶୁଦ୍ଧ ପାନୀୟ ଜଳର ତୁରନ୍ତ ଆବଶ୍ୟକତା ଅଛି।",
     )),
     EmergencyPreset("Flood / Rising Waters", "Severe flooding. Rapid water rise. Immediate boat evacuation needed.", 5, mapOf(
         "hi" to "गंभीर बाढ़ आई है। जलस्तर तेजी से बढ़ रहा है। नाव द्वारा तुरंत निकासी की आवश्यकता है।",
@@ -166,6 +205,8 @@ val EmergencyPresets = listOf(
         "bn" to "ভয়াবহ বন্যা। জল বাড়ছে। নৌকায় তাৎক্ষণিক উদ্ধার প্রয়োজন।",
         "mr" to "भीषण पूर आला आहे. पाण्याची पातळी वाढत आहे. बोटीने बाहेर काढण्याची गरज आहे.",
         "gu" to "ભારે પૂર. પાણીનું સ્તર ઝડપથી વધી રહ્યું છે. બોટ દ્વારા બચાવની જરૂર છે.",
+        "pa" to "ਭਾਰੀ ਹੜ੍ਹ ਆਇਆ ਹੈ। ਪਾਣੀ ਤੇਜ਼ੀ ਨਾਲ ਵੱਧ ਰਿਹਾ ਹੈ। ਕਿਸ਼ਤੀ ਰਾਹੀਂ ਤੁਰੰਤ ਬਚਾਅ ਦੀ ਲੋੜ ਹੈ।",
+        "or" to "ଭୟାବହ ବନ୍ୟା। ପାଣି ଦ୍ରୁତ ବଢ଼ୁଛି। ଡଙ୍ଗା ଦ୍ୱାରା ତୁରନ୍ତ ଉଦ୍ଧାର ଆବଶ୍ୟକ।",
     )),
     EmergencyPreset("Food & Infant Supplies", "Emergency food, infant formula, and basic sustenance urgently needed.", 6, mapOf(
         "hi" to "आपातकालीन भोजन और बच्चों के आहार की तत्काल आवश्यकता है।",
@@ -176,6 +217,8 @@ val EmergencyPresets = listOf(
         "bn" to "জরুরি খাবার এবং শিশুদের দুধ অবিলম্বে প্রয়োজন।",
         "mr" to "अन्न आणि लहान मुलांचे दूध तातडीने आवश्यक आहे.",
         "gu" to "કટોકટી ખોરાક અને બાળકોના દૂધની તાતી જરૂર છે.",
+        "pa" to "ਐਮਰਜੈਂਸੀ ਭੋਜਨ ਅਤੇ ਬੱਚਿਆਂ ਦੇ ਦੁੱਧ ਦੀ ਤੁਰੰਤ ਲੋੜ ਹੈ।",
+        "or" to "ଜରୁରୀ ଖାଦ୍ୟ ଏବଂ ଶିଶୁ ଖାଦ୍ୟ ତୁରନ୍ତ ଆବଶ୍ୟକ।",
     )),
     EmergencyPreset("Hazardous Gas Leak", "Toxic chemical or gas leak detected. Evacuate upwind immediately.", 7, mapOf(
         "hi" to "जहरीली गैस का रिसाव हुआ है। हवा की विपरीत दिशा में तुरंत निकलें।",
@@ -186,6 +229,8 @@ val EmergencyPresets = listOf(
         "bn" to "বিষাক্ত গ্যাস লিক হয়েছে। অবিলম্বে নিরাপদ স্থানে যান।",
         "mr" to "विषारी वायू गळती झाली आहे. लगेच सुरक्षित ठिकाणी जा.",
         "gu" to "ઝેરી ગેસ લીક થયો છે. તરત જ સુરક્ષિત સ્થળે પહોંચો.",
+        "pa" to "ਜ਼ਹਿਰੀਲੀ ਗੈਸ ਲੀਕ ਹੋਈ ਹੈ। ਤੁਰੰਤ ਸੁਰੱਖਿਅਤ ਥਾਂ 'ਤੇ ਜਾਓ।",
+        "or" to "ବିଷାକ୍ତ ଗ୍ୟାସ୍ ଲିକ୍ ହୋଇଛି। ତୁରନ୍ତ ସୁରକ୍ଷିତ ସ୍ଥାନକୁ ଯାଆନ୍ତୁ।",
     )),
     EmergencyPreset("Power / Oxygen Failure", "Critical power loss. Patient oxygen or life support backup required immediately.", 8, mapOf(
         "hi" to "बिजली गुल हो गई है। मरीज के लिए ऑक्सीजन या जीवन रक्षक बैकअप की तुरंत जरूरत है।",
@@ -196,6 +241,8 @@ val EmergencyPresets = listOf(
         "bn" to "বিদ্যুৎ সংযোগ বিচ্ছিন্ন। রোগীর জন্য অবিলম্বে অক্সিজেন ব্যাকআপ প্রয়োজন।",
         "mr" to "वीज गेली आहे. ऑक्सिजन किंवा व्हेंटिलेटरची तातडीने गरज आहे.",
         "gu" to "વીજળી ગુલ થઈ ગઈ છે. દર્દી માટે ઓક્સિજન સપોર્ટ તાત્કાલિક જરૂરી છે.",
+        "pa" to "ਬਿਜਲੀ ਬੰਦ ਹੋ ਗਈ ਹੈ। ਮਰੀਜ਼ ਲਈ ਆਕਸੀਜਨ ਜਾਂ ਲਾਈਫ਼ ਸਪੋਰਟ ਦੀ ਤੁਰੰਤ ਲੋੜ ਹੈ।",
+        "or" to "ବିଦ୍ୟୁତ୍ ବିଚ୍ଛିନ୍ନ ହୋଇଛି। ରୋଗୀଙ୍କ ପାଇଁ ଅମ୍ଳଜାନ ବା ଜୀବନରକ୍ଷକ ସହାୟତା ତୁରନ୍ତ ଆବଶ୍ୟକ।",
     )),
 )
 

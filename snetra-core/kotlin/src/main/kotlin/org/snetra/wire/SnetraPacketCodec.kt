@@ -344,11 +344,17 @@ object SnetraPacketCodec {
         val compressionMode = input.readByte().toInt()
         val originalTextLength = input.readUnsignedShort()
         val text = when (compressionMode) {
+            1 -> {
+                val compressedLength = input.readUnsignedShort()
+                val compressed = ByteArray(compressedLength)
+                input.readFully(compressed)
+                "[Brotli compressed text]"
+            }
             2 -> {
                 val compressedLength = input.readUnsignedShort()
                 val compressed = ByteArray(compressedLength)
                 input.readFully(compressed)
-                inflate(compressed, originalTextLength).toString(Charsets.UTF_8)
+                runCatching { String(inflate(compressed, originalTextLength), Charsets.UTF_8) }.getOrDefault("[Inflate error]")
             }
             else -> {
                 val textBytes = ByteArray(originalTextLength)

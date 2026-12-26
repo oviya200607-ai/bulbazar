@@ -27,7 +27,9 @@ class DomainTest {
         val medical = EmergencyPresets.first()
         assertTrue(medical.textFor("hi").contains("चिकित्सा"))
         assertTrue(medical.textFor("ta").contains("மருத்துவ"))
-        assertEquals(medical.text, medical.textFor("pa"))
+        assertTrue(medical.textFor("pa").contains("ਡਾਕਟਰੀ"))
+        assertTrue(medical.textFor("or").contains("ଚିକିତ୍ସା"))
+        assertEquals(medical.text, medical.textFor("xx"))
     }
 
     @Test

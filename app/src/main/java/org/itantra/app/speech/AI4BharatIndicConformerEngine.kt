@@ -79,15 +79,21 @@ class AI4BharatIndicConformerEngine private constructor(
                 }
             }
             if (bestGlobalId != BLANK_ID && bestGlobalId != previousGlobalId) {
-                transcript.append(tokens[bestGlobalId - languageStart])
+                val token = tokens.getOrNull(bestGlobalId - languageStart) ?: ""
+                if (token.isNotEmpty() && token != "<unk>" && token != "|") {
+                    transcript.append(token)
+                }
             }
             previousGlobalId = bestGlobalId
         }
-        return transcript.toString()
+        val result = transcript.toString()
             .replace('▁', ' ')
+            .replace('\u2581', ' ')
             .replace(Regex("\\s+"), " ")
             .replace(Regex("\\s+([,.!?;:])"), "$1")
             .trim()
+        android.util.Log.i("IndicConformer", "transcribe language=$languageCode frames=$frames result=\"$result\"")
+        return result
     }
 
     private fun floatTensor(values: FloatArray): OnnxTensor = OnnxTensor.createTensor(
@@ -152,7 +158,7 @@ class AI4BharatIndicConformerEngine private constructor(
             val options = OrtSession.SessionOptions().apply {
                 setIntraOpNumThreads(min(4, Runtime.getRuntime().availableProcessors().coerceAtLeast(1)))
                 setInterOpNumThreads(1)
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
             }
             try {
                 val vocabularyJson = JSONObject(File(directory, "vocab.json").readText())

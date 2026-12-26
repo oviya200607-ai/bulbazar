@@ -29,7 +29,8 @@ import org.itantra.app.ui.theme.*
 @Composable
 internal fun PhoneCallScreen(state: AppUiState, onAccept: () -> Unit, onMute: () -> Unit, onEnd: () -> Unit,
     onToggleSpeaker: () -> Unit = {},
-    onSourceLanguage: () -> Unit = {}, onTargetLanguage: () -> Unit = {}) {
+    onSourceLanguage: () -> Unit = {}, onTargetLanguage: () -> Unit = {},
+    onListeningLanguage: () -> Unit = {}) {
     val call = state.phoneCall
     val incoming = call.phase == PhonePhase.INCOMING
     val active = call.phase == PhonePhase.ACTIVE
@@ -68,18 +69,18 @@ internal fun PhoneCallScreen(state: AppUiState, onAccept: () -> Unit, onMute: ()
                         else -> "Waiting for your turn…"
                     }, color = Aqua, fontSize = 17.sp)
                     Spacer(Modifier.height(16.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                         TextButton(onClick = onSourceLanguage, enabled = !incoming) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text("I speak", color = Muted, fontSize = 11.sp)
+                                Text("My preferred", color = Muted, fontSize = 11.sp)
                                 Text(state.sourceLanguage.englishName, color = Aqua, fontSize = 14.sp)
                             }
                         }
-                        Text("→", color = Muted)
-                        TextButton(onClick = onTargetLanguage, enabled = !incoming) {
+                        Text("⇄", color = Muted)
+                        TextButton(onClick = onListeningLanguage, enabled = !incoming) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text("They hear", color = Muted, fontSize = 11.sp)
-                                Text(state.targetLanguage.englishName, color = Aqua, fontSize = 14.sp)
+                                Text("My listening", color = Muted, fontSize = 11.sp)
+                                Text(state.listeningLanguage.englishName, color = Aqua, fontSize = 14.sp)
                             }
                         }
                     }

@@ -210,5 +210,13 @@ class SessionWire {
         }
     }
 
+    @Synchronized
+    fun reset() {
+        sent.clear()
+        received.clear()
+        sendSequence = 0
+        receiveSequence = 0
+    }
+
     fun snapshot(): String = "tx=${tx.get()} rx=${rx.get()} controlTx=${controlTx.get()} controlRx=${controlRx.get()} framingTx=${headerTx.get()} retryTx=${retransmittedTx.get()} encodeNs=${encodeNanos.get()} decodeNs=${decodeNanos.get()} socketWriteNs=${writeNanos.get()}"
 }

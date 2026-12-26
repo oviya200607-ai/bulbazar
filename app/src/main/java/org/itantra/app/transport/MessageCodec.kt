@@ -134,12 +134,13 @@ object MessageCodec {
     fun encodeReadReceipt(messageId: String, readAtMs: Long = System.currentTimeMillis()): String =
         SnetraPacketCodec.encodeReadReceiptToString(messageId, readAtMs)
 
-    fun encodeHello(nodeId: String, name: String, languageCode: String, publicKey: String? = null): String = JSONObject().apply {
+    fun encodeHello(nodeId: String, name: String, languageCode: String, publicKey: String? = null, role: String = "phone"): String = JSONObject().apply {
         put("v", if (publicKey == null) 3 else 4)
         put("type", "hello")
         put("node", nodeId)
         put("name", name)
         put("language", languageCode)
+        if (role != "phone" && role.isNotBlank()) put("role", role)
         publicKey?.let { put("publicKey", it) }
         put("wire", org.itantra.wire.CompactWire.CAPABILITY)
         put("session", org.itantra.wire.SessionWire.CAPABILITY)
@@ -170,6 +171,29 @@ object MessageCodec {
     fun encodeProbeReply(id: String, sentAtMs: Long): String =
         SnetraPacketCodec.encodeProbeReplyToString(id, sentAtMs)
 
+    fun encodeLocateControl(
+        action: String,
+        sessionId: String,
+        originId: String,
+        rssi: Int? = null,
+        timestampMs: Long = System.currentTimeMillis(),
+    ): String = JSONObject().apply {
+        put("v", 3)
+        put("type", "locate")
+        put("action", action)
+        put("sessionId", sessionId)
+        put("originId", originId)
+        put("ts", timestampMs)
+        rssi?.let { put("rssi", it) }
+    }.toString()
+
+    fun encodeDisconnect(nodeId: String, reason: String = "user"): String = JSONObject().apply {
+        put("v", 3)
+        put("type", "disconnect")
+        put("node", nodeId)
+        put("reason", reason)
+    }.toString()
+
     fun decodeFrame(raw: String): WireFrame {
         if (SnetraPacketCodec.isSnetraPacket(raw)) {
             val frame = SnetraPacketCodec.decodeFrame(raw)
@@ -180,11 +204,12 @@ object MessageCodec {
         val version = json.optInt("v", 1)
         require(version in 1..4) { "Unsupported packet version" }
         when (json.optString("type", "message")) {
+            "disconnect" -> return WireFrame.Disconnect(json.optString("node", "unknown"), json.optString("reason", "user"))
             "speech-done" -> return WireFrame.SpeechCompletion(json.getString("id"))
             "ack" -> return WireFrame.Acknowledgement(json.getString("id"), json.getLong("receivedAt"))
             "read" -> return WireFrame.ReadReceipt(json.getString("id"), json.getLong("readAt"))
             "hello" -> return WireFrame.Hello(
-                json.getString("node"), json.optString("name", "iTantra phone"), json.optString("language", "hi"),
+                json.getString("node"), json.optString("name", "iTantra phone"), json.optString("language", "en"),
                 json.optString("publicKey").takeIf { it.isNotBlank() }, json.optString("role", "phone"),
                 json.optString("wire") == org.itantra.wire.CompactWire.CAPABILITY,
                 json.optString("session") == org.itantra.wire.SessionWire.CAPABILITY,
@@ -209,7 +234,7 @@ object MessageCodec {
                         add(DirectContact(
                             item.getString("id"),
                             item.optString("name", "iTantra phone"),
-                            item.optString("language", "hi"),
+                            item.optString("language", "en"),
                             publicKey = item.optString("publicKey").takeIf { it.isNotBlank() },
                             binarySpeech = item.optString("speech") == org.itantra.wire.BinarySpeechPayload.CAPABILITY,
                             stcts = item.optString("stcts") == org.itantra.stcts.StctsSpeechCodec.CAPABILITY,
@@ -219,6 +244,15 @@ object MessageCodec {
             }
             "probe" -> return WireFrame.Probe(json.getString("id"), json.getLong("sentAt"))
             "probe-reply" -> return WireFrame.ProbeReply(json.getString("id"), json.getLong("sentAt"))
+            "image-chunk" -> return WireFrame.ImageChunk(RescueImageCodec.decodeChunkFromWire(json))
+            "image-ack" -> return WireFrame.ImageAck(RescueImageCodec.decodeAckFromWire(json))
+            "locate" -> return WireFrame.LocateControl(
+                action = json.getString("action"),
+                sessionId = json.getString("sessionId"),
+                originId = json.getString("originId"),
+                timestampMs = json.optLong("ts", System.currentTimeMillis()),
+                rssi = if (json.has("rssi") && !json.isNull("rssi")) json.getInt("rssi") else null,
+            )
         }
         val semanticJson = json.optJSONObject("semantic")
         val semantic = semanticJson?.let { value ->
@@ -271,6 +305,7 @@ object PacketCompression {
 }
 
 sealed interface WireFrame {
+    data class Disconnect(val nodeId: String, val reason: String = "user") : WireFrame
     data class SpeechCompletion(val id: String) : WireFrame
     data class Message(val packet: IncomingPacket) : WireFrame
     data class Acknowledgement(val messageId: String, val receivedAtMs: Long) : WireFrame
@@ -299,6 +334,15 @@ sealed interface WireFrame {
     ) : WireFrame
     data class Probe(val id: String, val sentAtMs: Long) : WireFrame
     data class ProbeReply(val id: String, val sentAtMs: Long) : WireFrame
+    data class ImageChunk(val packet: ImageChunkPacket) : WireFrame
+    data class ImageAck(val packet: ImageAckPacket) : WireFrame
+    data class LocateControl(
+        val action: String,
+        val sessionId: String,
+        val originId: String,
+        val timestampMs: Long = System.currentTimeMillis(),
+        val rssi: Int? = null,
+    ) : WireFrame
 }
 
 data class IncomingPacket(
@@ -316,4 +360,11 @@ data class IncomingPacket(
     val semantic: SemanticPayload? = null,
     val recipientId: String? = null,
     val recipientName: String = "Everyone",
+    val conversationId: String? = null,
+    val replyToMessageId: String? = null,
+    val attachmentId: String? = null,
+    val mediaUrl: String? = null,
+    val mediaMimeType: String? = null,
+    val messageType: String? = null,
+    val senderRole: String? = null,
 )

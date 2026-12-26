@@ -36,11 +36,7 @@ class LoraTransport(private val context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var driver: UsbCdcDriver? = null
 
-    private val nodeId = context.getSharedPreferences("itantra-node", Context.MODE_PRIVATE).let { preferences ->
-        preferences.getString("node-id", null) ?: UUID.randomUUID().toString().take(8).also {
-            preferences.edit().putString("node-id", it).apply()
-        }
-    }
+    val nodeId: String = HubWifiTransport.loadPersistentNodeId(context)
     private var nodeName = context.getSharedPreferences("itantra-profile", Context.MODE_PRIVATE)
         .getString("display-name", null)?.takeIf { it.isNotBlank() }
         ?: "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifBlank { "iTantra phone" }
@@ -80,6 +76,12 @@ class LoraTransport(private val context: Context) {
 
     private val _probeResults = MutableSharedFlow<Long>(extraBufferCapacity = 8)
     val probeResults = _probeResults.asSharedFlow()
+
+    private val _incomingImageChunks = MutableSharedFlow<ImageChunkPacket>(extraBufferCapacity = 1024)
+    val incomingImageChunks = _incomingImageChunks.asSharedFlow()
+
+    private val _imageAcks = MutableSharedFlow<ImageAckPacket>(extraBufferCapacity = 1024)
+    val imageAcks = _imageAcks.asSharedFlow()
 
     private val _rssi = MutableStateFlow<Float?>(null)
     val rssi = _rssi.asStateFlow()
@@ -232,8 +234,17 @@ class LoraTransport(private val context: Context) {
         // 1. Use short ID (12 chars max) to save up to 24 binary bytes (32 Base64 chars)
         val shortId = if (message.id.length > 12) message.id.take(12) else message.id
 
-        // 2. Keep only vital semantic entities (phone signaling and life safety)
-        val vitalKeys = setOf("phoneSession", "phoneAction", "phoneDuplex", "people", "location", "severity")
+        // 2. Keep vital semantic entities (phone signaling, life safety, and GPS telemetry)
+        val isLocationOrEmergency = message.priority == MessagePriority.EMERGENCY ||
+            message.text.trimStart().startsWith("📍") ||
+            message.semantic?.entities?.get("isLocation") == "true" ||
+            message.semantic?.entities?.containsKey("latitude") == true
+        val vitalKeys = buildSet {
+            addAll(listOf("phoneSession", "phoneAction", "phoneDuplex", "people", "location", "severity"))
+            if (isLocationOrEmergency) {
+                addAll(listOf("latitude", "longitude", "accuracy", "locationAt", "battery", "isLastKnown", "locationUnavailable"))
+            }
+        }
         var currentSemantic = message.semantic?.let { sem ->
             sem.copy(
                 entities = sem.entities.filterKeys { it in vitalKeys }
@@ -257,9 +268,14 @@ class LoraTransport(private val context: Context) {
             maxHops = 4
         )
 
-        // 4. If still > 250 bytes, drop semantic entities if not phone signaling
+        // 4. If still > 250 bytes, drop non-essential semantic entities (preserve SOS telemetry, location pin, and phone signaling)
         if (wireString.length > 250 && currentSemantic?.entities?.containsKey("phoneAction") != true) {
-            currentSemantic = currentSemantic?.copy(entities = emptyMap())
+            val preservedKeys = if (isLocationOrEmergency) {
+                setOf("latitude", "longitude", "accuracy", "locationAt", "battery", "isLastKnown", "locationUnavailable")
+            } else emptySet()
+            currentSemantic = currentSemantic?.copy(
+                entities = currentSemantic.entities.filterKeys { it in preservedKeys }
+            )
             loraMessage = loraMessage.copy(semantic = currentSemantic)
             wireString = SnetraPacketCodec.encodeMessageToString(
                 message = loraMessage,
@@ -292,6 +308,35 @@ class LoraTransport(private val context: Context) {
             Log.i(TAG, "LoRa packet sent: ${shortId.take(8)} ($bytes bytes, len=${wireString.length})")
         }
         return success
+    }
+
+    fun sendImageChunk(chunk: ImageChunkPacket): Boolean {
+        val drv = driver
+        if (drv == null || !drv.isConnected) {
+            Log.w(TAG, "Cannot send LoRa image chunk: dongle not connected")
+            return false
+        }
+        val wireString = SnetraPacketCodec.encodeImageChunkToString(chunk)
+        val success = drv.writeLine(wireString)
+        if (success) {
+            val bytes = wireString.toByteArray(Charsets.UTF_8).size
+            val counts = _messageTxBytes.value.toMutableMap()
+            counts[chunk.transferId] = (counts[chunk.transferId] ?: 0L) + bytes
+            _messageTxBytes.value = counts
+            Log.d(TAG, "LoRa image chunk sent: ${chunk.chunkIndex + 1}/${chunk.totalChunks} ($bytes bytes)")
+        }
+        return success
+    }
+
+    fun sendImageAck(ack: ImageAckPacket): Boolean {
+        val drv = driver ?: return false
+        val ackStr = SnetraPacketCodec.encodeImageAckToString(
+            transferId = ack.transferId,
+            chunkIndex = ack.chunkIndex,
+            senderId = ack.senderId,
+            recipientId = ack.recipientId
+        )
+        return drv.writeLine(ackStr)
     }
 
     fun sendReadReceipts(ids: Collection<String>) {
@@ -409,6 +454,12 @@ class LoraTransport(private val context: Context) {
                 is WireFrame.ProbeReply -> {
                     val rtt = System.currentTimeMillis() - frame.sentAtMs
                     scope.launch { _probeResults.emit(rtt) }
+                }
+                is WireFrame.ImageChunk -> {
+                    _incomingImageChunks.tryEmit(frame.packet)
+                }
+                is WireFrame.ImageAck -> {
+                    _imageAcks.tryEmit(frame.packet)
                 }
                 else -> Unit
             }

@@ -15,9 +15,20 @@ data class NeuralTranslation(val text: String, val latencyMs: Long)
 
 /** AI4Bharat IndicTrans2 distilled 200M, dynamic INT8, greedy CPU inference. */
 class IndicTransInt8Engine(context: Context) : Closeable {
-    private val modelPackRoot = File(context.getExternalFilesDir(null), "model-packs")
-    private val englishToIndicPack = File(modelPackRoot, "indictrans2-en-indic-int8")
-    private val indicToEnglishPack = File(modelPackRoot, "indictrans2-indic-en-int8")
+    private val externalPackRoot = context.getExternalFilesDir(null)?.let { File(it, "model-packs") }
+    private val internalPackRoot = File(context.filesDir, "model-packs")
+    private val englishToIndicPack: File
+        get() = resolvePackDir("indictrans2-en-indic-int8")
+    private val indicToEnglishPack: File
+        get() = resolvePackDir("indictrans2-indic-en-int8")
+
+    private fun resolvePackDir(name: String): File {
+        val external = externalPackRoot?.let { File(it, name) }
+        if (external != null && isPackInstalled(external)) return external
+        val internal = File(internalPackRoot, name)
+        if (isPackInstalled(internal)) return internal
+        return external ?: internal
+    }
     // Loading ORT's native core is intentionally deferred until the first neural
     // translation; opening the radio/chat UI must not pay the AI initialization cost.
     private val environment: OrtEnvironment by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
@@ -43,7 +54,19 @@ class IndicTransInt8Engine(context: Context) : Closeable {
 
     /** Kept for the existing English-to-Indic pack checks. */
     val installed: Boolean get() = isPackInstalled(englishToIndicPack)
-    val sixLanguageInstalled: Boolean get() = installed && isPackInstalled(indicToEnglishPack)
+    val indicToEnglishInstalled: Boolean get() = isPackInstalled(indicToEnglishPack)
+    val sixLanguageInstalled: Boolean get() = installed && indicToEnglishInstalled
+
+    fun missingPacksFor(source: String, target: String): List<String> {
+        if (source == target || source !in LANGUAGE_TAGS || target !in LANGUAGE_TAGS) return emptyList()
+        val missing = mutableListOf<String>()
+        if (source != "en" && !indicToEnglishInstalled) missing += "indictrans2-indic-en-int8"
+        if (target != "en" && !installed) missing += "indictrans2-en-indic-int8"
+        return missing
+    }
+
+    fun supportsPairOffline(source: String, target: String): Boolean =
+        source in LANGUAGE_TAGS && target in LANGUAGE_TAGS && missingPacksFor(source, target).isEmpty()
 
     @Synchronized
     fun translate(text: String, source: String, target: String): NeuralTranslation? {
@@ -67,41 +90,49 @@ class IndicTransInt8Engine(context: Context) : Closeable {
             val started = System.currentTimeMillis()
             val src = session.sourceTokenizer
             val tgt = session.targetTokenizer
-            val sourceTag = src.encode(requireNotNull(LANGUAGE_TAGS[source]), false, false).ids.first()
-            val targetTag = src.encode(requireNotNull(LANGUAGE_TAGS[target]), false, false).ids.first()
-            val normalized = if (source == "en") normalizeSpacing(text) else IndicScriptTransliterator.toDevanagari(text, source)
-            val body = src.encode(if (normalized.startsWith(' ')) normalized else " $normalized")
-            val ids = longArrayOf(sourceTag, targetTag, *body.ids)
+            val cleanText = text.trim()
+            if (cleanText.isEmpty()) return null
+            val sourceTag = requireNotNull(LANGUAGE_TAGS[source])
+            val targetTag = requireNotNull(LANGUAGE_TAGS[target])
+            val normalized = if (source == "en") normalizeSpacing(cleanText) else IndicScriptTransliterator.toDevanagari(cleanText, source)
+            val prompt = "$sourceTag $targetTag $normalized"
+            val encoded = src.encode(prompt)
+            val ids = encoded.ids
                 .map { if (it < direction.sourceDictionarySize) it else UNK_ID }
                 .toLongArray()
-            val mask = longArrayOf(1, 1, *body.attentionMask).copyOf(ids.size)
+            val mask = encoded.attentionMask
 
             longTensor(ids).use { inputIds ->
                 longTensor(mask).use { attention ->
-                    session.encoder.run(mapOf("input_ids" to inputIds, "attention_mask" to attention)).use { encoded ->
-                        val hidden = encoded.get(0) as OnnxTensor
+                    session.encoder.run(mapOf("input_ids" to inputIds, "attention_mask" to attention)).use { encodedOut ->
+                        val hidden = encodedOut.get(0) as OnnxTensor
                         val outputIds = decode(session, hidden, attention)
                         val safe = outputIds.map { if (it < direction.targetDictionarySize) it else UNK_ID }.toLongArray()
                         val devanagari = tgt.decode(safe, true).trim()
+                        val cleanDevanagari = normalizeSpacing(devanagari.replace('▁', ' ').replace('\u2581', ' '))
+                        val rawTranslated = if (target == "en") cleanDevanagari else IndicScriptTransliterator.fromDevanagari(cleanDevanagari, target)
+                        val translatedText = normalizeSpacing(rawTranslated)
+                        android.util.Log.i("IndicTrans", "translateDirection $source->$target latencyMs=${System.currentTimeMillis() - started} output=\"$translatedText\"")
                         NeuralTranslation(
-                            text = if (target == "en") normalizeSpacing(devanagari) else IndicScriptTransliterator.fromDevanagari(devanagari, target),
+                            text = translatedText,
                             latencyMs = (System.currentTimeMillis() - started).coerceAtLeast(1),
                         )
                     }
                 }
             }
         } catch (error: Throwable) {
-            android.util.Log.w("ITantraNeural", "Neural translation failed: ${error.message}")
+            android.util.Log.e("IndicTrans", "Neural translation failed ($source->$target): ${error.message}", error)
             null
         }
     }
 
     private fun decode(session: DirectionSession, hidden: OnnxTensor, attention: OnnxTensor): List<Long> {
-        val output = mutableListOf(DECODER_START_ID)
+        val output = mutableListOf<Long>()
         var previous: OrtSession.Result? = null
         try {
             repeat(MAX_NEW_TOKENS) { step ->
-                longTensor(longArrayOf(output.last())).use { decoderInput ->
+                val inputToken = if (step == 0) DECODER_START_ID else output.last()
+                longTensor(longArrayOf(inputToken)).use { decoderInput ->
                     val result = if (step == 0) {
                         session.decoder.run(mapOf(
                             "input_ids" to decoderInput,
@@ -137,8 +168,9 @@ class IndicTransInt8Engine(context: Context) : Closeable {
                     }
                     previous?.close()
                     previous = result
-                    output += best.toLong()
-                    if (best.toLong() == EOS_ID) return output
+                    val predictedId = best.toLong()
+                    if (predictedId == EOS_ID) return output
+                    output += predictedId
                 }
             }
             return output
@@ -152,13 +184,21 @@ class IndicTransInt8Engine(context: Context) : Closeable {
 
     private fun ensureLoaded(direction: Direction, pack: File): DirectionSession {
         loadedSessions[direction]?.let { return it }
+        // Evict opposite direction session to prevent dual ~700MB ORT models (~1.4GB) coexisting in RAM and crashing devices
+        loadedSessions.entries.toList().forEach { (d, s) ->
+            if (d != direction) {
+                runCatching { s.close() }
+                loadedSessions.remove(d)
+            }
+        }
+        System.gc()
         require(isPackInstalled(pack)) { "IndicTrans2 INT8 ${direction.packName} model pack is incomplete" }
         val src = HuggingFaceTokenizer.newInstance(File(pack, "tokenizer_src.json").toPath())
         val tgt = HuggingFaceTokenizer.newInstance(File(pack, "tokenizer_tgt.json").toPath())
         val options = OrtSession.SessionOptions().apply {
             setIntraOpNumThreads(min(4, Runtime.getRuntime().availableProcessors().coerceAtLeast(1)))
             setInterOpNumThreads(1)
-            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
         }
         val enc = environment.createSession(File(pack, "encoder_model.onnx").absolutePath, options)
         val dec = environment.createSession(File(pack, "decoder_model.onnx").absolutePath, options)
@@ -184,7 +224,7 @@ class IndicTransInt8Engine(context: Context) : Closeable {
 
     private fun normalizeSpacing(text: String): String = text.trim()
         .replace(Regex("\\s+"), " ")
-        .replace(Regex("\\s+([,.!?;:])"), "$1")
+        .replace(Regex("\\s+([,.!?;:\u0964\u0965])"), "$1")
 
     private companion object {
         const val UNK_ID = 3L

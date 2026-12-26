@@ -9,6 +9,7 @@ static jbyteArray fail(JNIEnv* env, const char* message) {
 }
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_org_itantra_stcts_BrotliNative_compress(JNIEnv* env, jobject, jbyteArray input) {
+    if (input == nullptr) return fail(env, "Input buffer is null");
     const jsize size = env->GetArrayLength(input);
     if (size < 0 || size > 65534) return fail(env, "STCTS text exceeds bound");
     std::vector<uint8_t> source(size);
@@ -23,6 +24,7 @@ Java_org_itantra_stcts_BrotliNative_compress(JNIEnv* env, jobject, jbyteArray in
 }
 extern "C" JNIEXPORT jbyteArray JNICALL
 Java_org_itantra_stcts_BrotliNative_decompress(JNIEnv* env, jobject, jbyteArray input, jint expected) {
+    if (input == nullptr) return fail(env, "Input buffer is null");
     const jsize size = env->GetArrayLength(input);
     if (size < 0 || size > 65534 || expected < 0 || expected > 65534)
         return fail(env, "STCTS content exceeds bound");

@@ -9,14 +9,14 @@ class WhisperTurboEngine private constructor(
     private var handle: Long,
 ) : AutoCloseable {
 
-    fun transcribe(samples: FloatArray, knownNames: Collection<String>): String {
+    fun transcribe(samples: FloatArray, knownNames: Collection<String>, languageCode: String = "en"): String {
         check(handle != 0L) { "Whisper Large-v3-Turbo is closed" }
         val names = knownNames.map(String::trim).filter(String::isNotBlank).take(20)
         val prompt = buildString {
             append("Emergency rescue communication. Preserve names, phone numbers, locations, and medical terms exactly.")
             if (names.isNotEmpty()) append(" Known names: ${names.joinToString(", ")}.")
         }
-        return native.nativeTranscribe(handle, samples, prompt)
+        return native.nativeTranscribe(handle, samples, prompt, languageCode)
             .replace(Regex("\\s+"), " ")
             .trim()
     }
@@ -54,6 +54,6 @@ class WhisperTurboNative {
     init { System.loadLibrary("itantra_whisper") }
 
     external fun nativeCreate(modelPath: String): Long
-    external fun nativeTranscribe(handle: Long, audio: FloatArray, prompt: String): String
+    external fun nativeTranscribe(handle: Long, audio: FloatArray, prompt: String, language: String): String
     external fun nativeRelease(handle: Long)
 }

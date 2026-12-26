@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <exclude domain="sharedpref" path="itantra-crypto.xml" />
+    <exclude domain="sharedpref" path="itantra-edge-hub.xml" />
+    <exclude domain="sharedpref" path="itantra-node.xml" />
+    <exclude domain="database" path="itantra-chats.db" />
+    <exclude domain="database" path="itantra-chats.db-journal" />
+    <exclude domain="database" path="itantra-chats.db-wal" />
+</full-backup-content>

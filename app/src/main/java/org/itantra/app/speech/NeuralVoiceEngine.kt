@@ -18,6 +18,7 @@ class NeuralVoiceEngine(context: Context) : Closeable {
     private val appContext = context.applicationContext
     private val packStore = SpeechModelPackStore(appContext)
     private val verifiedFiles = mutableMapOf<String, VerifiedFile>()
+    private val verifiedPrefs = appContext.getSharedPreferences("itantra-verified-voice-packs", Context.MODE_PRIVATE)
     private var loadedEngineKey: EngineKey? = null
     private var engine: OfflineTts? = null
 
@@ -93,7 +94,10 @@ class NeuralVoiceEngine(context: Context) : Closeable {
             noiseScale = manifest.optDouble("noiseScale", 0.667).toFloat(),
             noiseScaleW = manifest.optDouble("noiseScaleW", 0.8).toFloat(),
             lengthScale = manifest.optDouble("lengthScale", 1.0).toFloat(),
-            threads = manifest.optInt("threads", 2).coerceIn(1, 4),
+            threads = maxOf(
+                manifest.optInt("threads", 2).coerceIn(1, 4),
+                Runtime.getRuntime().availableProcessors().coerceIn(2, 4),
+            ),
         )
         return VoicePack(
             engineKey = engineKey,
@@ -143,11 +147,19 @@ class NeuralVoiceEngine(context: Context) : Closeable {
     }
 
     private fun verifySha256(file: File, expected: String) {
+        val len = file.length()
+        val mtime = file.lastModified()
         val cached = verifiedFiles[file.path]
-        if (cached?.length == file.length() && cached.modifiedAt == file.lastModified() && cached.sha256 == expected) return
+        if (cached?.length == len && cached.modifiedAt == mtime && cached.sha256 == expected) return
+        val persisted = verifiedPrefs.getString(file.path, null)
+        val expectedRecord = "$len:$mtime:$expected"
+        if (persisted == expectedRecord) {
+            verifiedFiles[file.path] = VerifiedFile(len, mtime, expected)
+            return
+        }
         val digest = MessageDigest.getInstance("SHA-256")
-        file.inputStream().buffered().use { input ->
-            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+        file.inputStream().buffered(64 * 1024).use { input ->
+            val buffer = ByteArray(64 * 1024)
             while (true) {
                 val count = input.read(buffer)
                 if (count < 0) break
@@ -156,7 +168,8 @@ class NeuralVoiceEngine(context: Context) : Closeable {
         }
         val actual = digest.digest().joinToString("") { byte -> "%02x".format(byte.toInt() and 0xff) }
         require(actual == expected) { "Voice-pack checksum mismatch: ${file.name}" }
-        verifiedFiles[file.path] = VerifiedFile(file.length(), file.lastModified(), expected)
+        verifiedFiles[file.path] = VerifiedFile(len, mtime, expected)
+        verifiedPrefs.edit().putString(file.path, expectedRecord).apply()
     }
 
     private data class VoicePack(

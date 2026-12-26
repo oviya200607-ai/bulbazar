@@ -21,7 +21,7 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
         // Competition phones are arm64; x86 is retained for the bundled API-26 emulator.
-        ndk.abiFilters += setOf("arm64-v8a", "x86")
+        ndk.abiFilters += setOf("arm64-v8a", "x86", "armeabi-v7a")
         externalNativeBuild {
             cmake {
                 cppFlags += listOf("-std=c++17", "-O3")
@@ -92,6 +92,12 @@ android {
     buildFeatures.buildConfig = true
     packaging.resources.excludes += "/META-INF/{AL2.0,LGPL2.1}"
     androidResources.noCompress += listOf("onnx", "data", "txt", "bin")
+}
+
+androidComponents {
+    onVariants(selector().withBuildType("complete")) { variant ->
+        variant.packaging.jniLibs.excludes.add("**/x86/**")
+    }
 }
 
 dependencies {

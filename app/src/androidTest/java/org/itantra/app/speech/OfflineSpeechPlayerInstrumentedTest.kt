@@ -20,7 +20,7 @@ class OfflineSpeechPlayerInstrumentedTest {
         val successful = AtomicInteger()
         val neuralLanguages = ConcurrentHashMap.newKeySet<String>()
         val player = OfflineSpeechPlayer(ApplicationProvider.getApplicationContext()) { state ->
-            if (state.ready && state.detail.contains("Six offline voices ready")) ready.countDown()
+            if (state.ready && state.detail.contains("offline voices ready", ignoreCase = true)) ready.countDown()
             if (state.ready && state.detail.contains("playback complete")) {
                 if (state.audioMs > 0 && state.synthesisMs > 0 && state.realTimeFactor > 0) successful.incrementAndGet()
                 state.languageCode?.let { language ->

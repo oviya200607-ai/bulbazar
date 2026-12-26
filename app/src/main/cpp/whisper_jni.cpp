@@ -30,7 +30,7 @@ Java_org_itantra_app_speech_WhisperTurboNative_nativeCreate(
 
 extern "C" JNIEXPORT jstring JNICALL
 Java_org_itantra_app_speech_WhisperTurboNative_nativeTranscribe(
-        JNIEnv *env, jobject, jlong handle, jfloatArray audio, jstring prompt) {
+        JNIEnv *env, jobject, jlong handle, jfloatArray audio, jstring prompt, jstring language) {
     auto *context = reinterpret_cast<whisper_context *>(handle);
     if (context == nullptr || audio == nullptr) {
         throw_java(env, "Whisper recognizer is not ready");
@@ -40,11 +40,12 @@ Java_org_itantra_app_speech_WhisperTurboNative_nativeTranscribe(
     const jsize sample_count = env->GetArrayLength(audio);
     jfloat *samples = env->GetFloatArrayElements(audio, nullptr);
     const char *prompt_text = prompt == nullptr ? nullptr : env->GetStringUTFChars(prompt, nullptr);
+    const char *lang_str = language == nullptr ? nullptr : env->GetStringUTFChars(language, nullptr);
 
     whisper_full_params params = whisper_full_default_params(WHISPER_SAMPLING_GREEDY);
     const unsigned int hardware_threads = std::thread::hardware_concurrency();
     params.n_threads = static_cast<int>(hardware_threads == 0 ? 4 : std::min(6u, std::max(2u, hardware_threads)));
-    params.language = "en";
+    params.language = (lang_str != nullptr && lang_str[0] != '\0') ? lang_str : "en";
     params.translate = false;
     params.detect_language = false;
     params.no_context = true;
@@ -66,6 +67,7 @@ Java_org_itantra_app_speech_WhisperTurboNative_nativeTranscribe(
     const int result = whisper_full(context, params, samples, sample_count);
     env->ReleaseFloatArrayElements(audio, samples, JNI_ABORT);
     if (prompt_text != nullptr) env->ReleaseStringUTFChars(prompt, prompt_text);
+    if (lang_str != nullptr) env->ReleaseStringUTFChars(language, lang_str);
     if (result != 0) {
         throw_java(env, "Whisper Large-v3-Turbo transcription failed");
         return nullptr;

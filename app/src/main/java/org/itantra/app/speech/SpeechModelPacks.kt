@@ -38,10 +38,14 @@ object SpeechModelCatalog {
  * the number of installed languages.
  */
 class SpeechModelPackStore(context: Context) {
-    private val root = File(
-        context.getExternalFilesDir(null) ?: context.noBackupFilesDir,
-        "speech-model-packs",
-    ).apply { mkdirs() }
+    private val externalRoot = context.getExternalFilesDir(null)?.let { File(it, "speech-model-packs") }
+    private val internalRoot = File(context.filesDir, "speech-model-packs")
+    private val root: File
+        get() = when {
+            externalRoot != null && hasAnyPackManifest(externalRoot) -> externalRoot
+            hasAnyPackManifest(internalRoot) -> internalRoot
+            else -> externalRoot ?: internalRoot
+        }.apply { mkdirs() }
     private val active = mutableMapOf<SpeechPackKind, String>()
 
     @Synchronized
@@ -72,6 +76,16 @@ class SpeechModelPackStore(context: Context) {
 
     /** Shared models may be referenced by several language manifests, but never outside this root. */
     internal fun rootDirectory(): File = root.canonicalFile
+
+    private fun hasAnyPackManifest(dir: File): Boolean {
+        if (!dir.isDirectory) return false
+        val langs = dir.listFiles() ?: return false
+        return langs.any { langDir ->
+            langDir.isDirectory && SpeechPackKind.entries.any { kind ->
+                File(File(langDir, kind.name.lowercase()), MANIFEST).isFile
+            }
+        }
+    }
 
     private companion object { const val MANIFEST = "pack.json" }
 }
