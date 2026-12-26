@@ -1,29 +1,29 @@
-# iTantra EDGE — Offline Multilingual Emergency Communication System
+# iTantra EDGE — Offline Multilingual Emergency Care & First-Responder Communication System
 
-**Proof of Concept (PoC)** for **Smart India Hackathon (SIH) / ISRO Problem Statement 26173–26174**: resilient, infrastructure-independent multilingual voice, SOS, location, and media communication when cellular towers and internet backhaul fail.
+**Proof of Concept (PoC)** for the **CoERS & RBG Labs, IIT Madras — Road Safety Innovation Challenge & Hackathon 2027** ([coers.iitm.ac.in/road-safety-hackathon-2027](https://coers.iitm.ac.in/road-safety-hackathon-2027/)).
 
 ---
 
 ## 1. Theme and Problem
 
 ### Theme
-Disaster Management & Resilient Offline Tactical Communication.
+**Emergency Care that Saves Crash Victims** *(Theme 3 — Crash Alerts, First-Responder Tools & Trauma-Care Readiness Infrastructure)*.
 
 ### Problem Definition
-During cyclones, floods, earthquakes, landslides, and remote emergencies, 4G/5G cellular networks, power grids, and internet backhauls frequently collapse. Survivors and first responders face three compounding barriers:
-1. **Zero-Connectivity Dead Zones:** Standard messaging and emergency apps fail completely without cellular data or cloud servers.
-2. **Language Barriers Under Distress:** Survivors and rescue teams often speak different regional languages (e.g., Tamil, Hindi, Telugu, Kannada, Malayalam, English). Typing under panic or low literacy is slow and error-prone.
-3. **Bandwidth & Device Constraints:** Raw voice audio (64 kbps PCM) cannot traverse narrow-band emergency links (such as IN865 LoRa), and heavy cloud AI models cannot run offline on entry-level Android phones.
+On Indian rural roads, ghat sections, and highway corridors, road crash fatalities are heavily driven by delays during the **"Golden Hour"**. When a crash occurs in a cellular dead zone or congested corridor, victims, bystanders, and first responders face three critical bottlenecks:
+1. **Dead-Zone Communication Failure:** Standard calling, SMS, and emergency apps fail when cellular towers are absent, damaged, or unreachable along rural highways and ghats.
+2. **Multilingual Triage & Distress Barriers:** Crash victims, interstate drivers, bystanders, and ambulance/highway-patrol responders frequently speak different regional languages (Tamil, Hindi, Telugu, Kannada, Malayalam, English). Typing under trauma or injury is slow and error-prone.
+3. **Lack of Structured Crash Context:** First responders need immediate, actionable triage data—exact GPS coordinates, injury/fire/trapped category, crash-site photos, and voice updates—delivered reliably even over intermittent or low-bandwidth links.
 
 ---
 
 ## 2. Solution Overview
 
-**iTantra EDGE** is an offline-first emergency communication suite combining an **Android Survivor/Rescuer App**, an **Arduino UNO Q Edge Hub (`10.42.0.1:8082`)**, and **peer-to-peer / LoRa backup transports**:
+**iTantra EDGE** is an offline-first emergency care and first-responder communication suite combining an **Android Victim/Bystander & Responder App**, a **portable/vehicle-mounted Arduino UNO Q Edge Hub (`10.42.0.1:8082`)**, and **peer-to-peer / LoRa backup transports**:
 
-- **Survivors (Victim Role):** Connect automatically to the UNO Q offline Wi-Fi hotspot (`itantra-offline` / `iTantra-EDGE`), speak or type in their preferred language, and send **SOS alerts**, **real GPS coordinates**, **text**, **voice**, **images**, and **files** to the Rescue Team—even if the hub is temporarily unreachable (via persistent local SQLite outbox).
-- **Field Rescuers & Command Operators:** View isolated per-victim conversations, active SOS alerts, GPS locations, and attachments on the UNO Q dashboard (`http://10.42.0.1:8080/`) or Rescuer Android client, and reply directly to individual survivors.
-- **Independent Receiver-Side Multilingual Output:** Senders speak/type in **My Preferred Language** while receivers independently read and hear incoming messages (text, SOS, location descriptions, notifications) in **My Listening Language** using fully offline on-device ASR, IndicTrans2 translation, and neural TTS.
+- **Crash Victims & Bystanders (Survivor / `VICTIM` Role):** Connect automatically to a nearby patrol-vehicle, ambulance, or roadside **Arduino UNO Q** offline Wi-Fi hotspot (`itantra-offline` / `iTantra-EDGE`), speak or tap **SOS** in their own language, and transmit **Medical / Fire / Trapped SOS alerts**, **real GPS coordinates**, **crash-site photos**, **voice messages**, and **text**—with zero internet required and local SQLite outbox persistence if the link drops.
+- **Ambulances, Highway Patrol & Trauma-Care Responders (`RESCUER` / Command Dashboard):** View isolated per-victim incident threads, active SOS alerts, GPS locations, and crash photos on the UNO Q web dashboard (`http://10.42.0.1:8080/`) or Rescuer Android client, and reply directly to guide bystanders or coordinate trauma-care dispatch.
+- **Independent Receiver-Side Multilingual Output:** A victim or bystander can speak/type in **My Preferred Language** while the responder reads and hears incoming SOS alerts, location descriptions, and voice/text updates in **My Listening Language** using fully offline on-device ASR, IndicTrans2 translation, and neural TTS.
 
 ---
 
